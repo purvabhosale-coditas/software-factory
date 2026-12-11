@@ -13,6 +13,42 @@ baseline_validation: true       # run verification commands on the untouched bas
 # Which discovered command kinds the Orchestrator runs as validation: test, typecheck, lint, build
 verify_kinds: [test, typecheck, lint, build]
 
+# Real-browser verification of user-facing features (Playwright via Node; see README "Browser verification").
+# If it cannot run (no Node, no Playwright, no browser, app will not start) the job goes to needs-human: never a silent pass.
+browser:
+  enabled: true
+  node_command: node             # executable used to run core/browser/runner.cjs
+  start_timeout_seconds: 120     # how long the app may take to answer after it is started
+  run_timeout_seconds: 900       # whole browser run (all screens and journeys, both viewports)
+  step_timeout_ms: 8000          # each click / fill / expectation
+
+# What happens to an approved job.
+#   pull_request: push the branch factory/<job-id> to `remote` and open a pull request into the base branch with the GitHub CLI
+#                 (needs a git remote and `gh auth login`). The only push the factory ever makes; never forced, never a base branch.
+#   merge:        merge the branch into the local base branch (needs that checkout on the base branch, clean). Never pushes.
+# If the pull request cannot be opened (no remote, no gh, not signed in, push rejected) the job goes to needs-human with the
+# branch intact; fix the cause and run `factory approve <job-id>` to retry. Merging the pull request is always left to a person.
+delivery:
+  mode: pull_request
+  remote: origin
+  draft: false                   # true opens the pull request as a draft
+  gh_command: gh
+  timeout_seconds: 180
+
+# New requests while the factory is busy (see README "Requests, queue and concurrency").
+#   `factory run` queues the request instead of starting it when max_concurrent jobs are already running (--now overrides);
+#   `factory submit` always queues; `factory worker` runs queued requests. The limit counts jobs across ALL processes.
+queue:
+  max_concurrent: 1              # jobs running at the same moment, across every factory process
+  max_queued: 20                 # waiting requests; further submissions are refused
+
+# The factory's own status report, rewritten while a job runs: factory/status.md (text) and factory/status.json.
+status:
+  enabled: true
+  interval_seconds: 120          # "every few minutes"
+  stall_minutes: 15              # a running job with no board update for this long is reported under "stuck on"
+  team: ""                       # shown in the report header; empty = $FACTORY_TEAM, else "factory"
+
 max_steps:
   default: 40
   builder: 80

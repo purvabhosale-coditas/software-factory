@@ -42,6 +42,10 @@
   .chip.not_required { background:#f0f0f4; color:#aaa; }
   .reason { margin-top:6px; font-size:11px; color:var(--human); }
   .empty { color:var(--mute); font-size:12px; padding:4px 2px; }
+  #report { margin:12px 24px 0; padding:12px 16px; background:#fff; border:1px solid var(--line); border-radius:8px; display:none; gap:24px; flex-wrap:wrap; align-items:flex-start; }
+  #report pre { flex:none; margin:0; padding:0; white-space:pre; font:13px/1.55 ui-monospace,Consolas,monospace; overflow:visible; }
+  #report .side { color:var(--mute); font-size:12px; align-self:center; }
+  #report .stale { color:var(--changes); font-weight:600; }
   #banner { margin:14px 24px 0; padding:24px; text-align:center; color:var(--mute); background:#fff; border:1px dashed var(--line); border-radius:8px; display:none; }
   dialog { border:1px solid var(--line); border-radius:10px; padding:0; width:min(920px,94vw); height:min(82vh,760px); }
   dialog::backdrop { background:#0006; }
@@ -57,7 +61,8 @@
 </head>
 <body>
 <header><h1>Software factory</h1><span id="status">loading…</span></header>
-<div class="flow">discovery → spec → build ∥ test → test run → review (security · qa · code · ux · ui) → approval → merged &nbsp;|&nbsp; escalations wait in <b style="color:var(--human)">needs human</b>. Read-only view of board.json.</div>
+<div class="flow">discovery → spec → build ∥ test → test run → review (security · qa · code · ux · ui) → approval → pull request (or merge) &nbsp;|&nbsp; escalations wait in <b style="color:var(--human)">needs human</b>. Read-only view of board.json.</div>
+<div id="report"><pre id="report-text"></pre><div class="side" id="report-side"></div></div>
 <div id="banner"></div>
 <main class="board" id="board"></main>
 
@@ -71,8 +76,8 @@
 <script>
 const COLS = [
   ["discovery","Discovery",["queued","discovery"]], ["spec","Spec",["spec"]], ["build","Build + Test",["implement","rework"]],
-  ["test_execution","Test run",["test_execution"]], ["review","Review",["review"]], ["approval","Approval",["approval","merging"]],
-  ["merged","Merged",["merged"]], ["needs-human","Needs human",["needs-human","failed"]]];
+  ["test_execution","Test run",["test_execution","browser_check"]], ["review","Review",["review"]], ["approval","Approval",["approval","merging","opening-pr"]],
+  ["merged","Delivered",["merged","pr-opened"]], ["needs-human","Needs human",["needs-human","failed"]]];
 const KEYS = ["security","qa","code","ux","ui"];
 const ROLE_LABEL = {repository_discovery:"discovery", spec_writer:"spec", builder:"builder", test_agent:"test",
                     security:"sec", qa:"qa", ux:"ux", ui_design:"ui", code:"code", approver:"approver"};
@@ -97,6 +102,7 @@ function card(j) {
   b.append(badge(j.status));
   if (j.stage === "rework") b.append(badge("rework", "run"));
   if (j.test_execution && j.test_execution !== "pending") b.append(badge("tests " + j.test_execution, j.test_execution === "passed" ? "ok" : j.test_execution === "running" ? "run" : "failed"));
+  if (j.browser_check && !["pending", "not_required"].includes(j.browser_check)) b.append(badge("browser " + j.browser_check, j.browser_check === "passed" ? "ok" : j.browser_check === "running" ? "run" : "failed"));
   if (j.decision && j.decision !== "pending") b.append(badge(j.decision));
   c.append(b);
   const ag = el("div", "agents");
@@ -107,6 +113,11 @@ function card(j) {
     (j.history || []).forEach(h => rs.append(chipRow("R" + h.round, h.reviews)));
     rs.append(chipRow("R" + j.round, j.reviews));
     c.append(rs);
+  }
+  if (/^https?:\/\//.test(j.pr_url || "")) {
+    const a = el("a", "", "Pull request ↗"); a.href = j.pr_url; a.target = "_blank"; a.rel = "noopener noreferrer";
+    a.onclick = ev => ev.stopPropagation();
+    const row = el("div", "meta"); row.append(a); c.append(row);
   }
   if (j.reason) c.append(el("div", "reason", j.reason));
   (j.warnings || []).forEach(w => c.append(el("div", "reason", "⚠ " + w)));
@@ -142,6 +153,27 @@ async function poll() {
   }
 }
 
+// The factory writes status.json / status.md itself while a job runs. If it stops, the report goes stale and says so.
+async function pollReport() {
+  const box = document.getElementById("report"), side = document.getElementById("report-side");
+  try {
+    const [rj, rm] = await Promise.all([fetch("status.json?t=" + Date.now(), {cache: "no-store"}), fetch("status.md?t=" + Date.now(), {cache: "no-store"})]);
+    if (!rj.ok || !rm.ok) throw new Error("none yet");
+    const rep = await rj.json();
+    document.getElementById("report-text").textContent = await rm.text();
+    const age = Math.max(0, Math.round(Date.now() / 1000 - (rep.generated_epoch || 0)));
+    const q = rep.queue || {};
+    const queueLine = "queue: " + (q.queued || 0) + " waiting · " + (q.active_jobs || 0) + " running";
+    const busy = (rep.jobs || []).some(j => j.status === "in_progress");
+    if (busy && age > 2.5 * (rep.interval_seconds || 120)) {
+      side.replaceChildren(el("div", "stale", "⚠ report is " + Math.round(age / 60) + " min old: the factory has stopped reporting"), el("div", null, queueLine));
+    } else {
+      side.replaceChildren(el("div", null, "reported " + age + " s ago"), el("div", null, queueLine));
+    }
+    box.style.display = "flex";
+  } catch (e) { box.style.display = "none"; }
+}
+
 async function openJob(j) {
   const base = "jobs/" + j.id + "/";
   const rounds = Math.max(j.round || 0, (j.history || []).length);
@@ -166,7 +198,7 @@ async function openJob(j) {
   dlg.showModal();
 }
 
-poll(); setInterval(poll, 3000);
+poll(); pollReport(); setInterval(poll, 3000); setInterval(pollReport, 3000);
 </script>
 </body>
 </html>

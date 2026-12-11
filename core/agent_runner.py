@@ -99,8 +99,8 @@ class AgentResult:
 
 
 def run_agent(role, adapter, sandbox, system_prompt, task, outputs, max_steps=40, post_check=None,
-              log_path=None, max_validation_rounds=3, max_strikes=5):
-    """outputs: [(path_relative_to_job_dir, validator_kind)]."""
+              log_path=None, max_validation_rounds=3, max_strikes=5, on_usage=None):
+    """outputs: [(path_relative_to_job_dir, validator_kind)]. on_usage(usage_dict) is called after every model reply."""
     perms = ["Job files you may write: %s" % (", ".join("@job/" + p for p in sandbox.policy.get("job_write", [])) or "none"),
              "Workspace writes: %s" % {"none": "not allowed", "any": "allowed (not .git, not protected test files)",
                                        "tests": "test files only"}[sandbox.policy.get("ws_write", "none")],
@@ -120,7 +120,11 @@ def run_agent(role, adapter, sandbox, system_prompt, task, outputs, max_steps=40
     try:
         for step in range(1, max_steps + 1):
             try:
-                reply = adapter.chat(fit_messages(messages, adapter.input_budget_chars()))
+                if on_usage and hasattr(adapter, "chat_ex"):
+                    reply, used = adapter.chat_ex(fit_messages(messages, adapter.input_budget_chars()))
+                    on_usage(used)
+                else:
+                    reply = adapter.chat(fit_messages(messages, adapter.input_budget_chars()))
             except ModelError as e:
                 note("[model error] %s" % e)
                 return AgentResult(False, error="model error: %s" % e, steps=step)

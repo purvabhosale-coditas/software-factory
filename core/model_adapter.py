@@ -89,6 +89,11 @@ class ModelAdapter:
         return text.replace(self.api_key, "***") if self.api_key else text
 
     def chat(self, messages):
+        return self.chat_ex(messages)[0]
+
+    def chat_ex(self, messages):
+        """-> (reply text, usage). usage = {prompt_tokens, completion_tokens, estimated}: the backend's own figures when it
+        reports them, else an estimate from text length, flagged `estimated`. Failed attempts are not counted."""
         attempt = 0
         while True:
             try:
@@ -101,11 +106,16 @@ class ModelAdapter:
                 attempt += 1
 
     def _once(self, messages):
-        text = self._http(messages) if self.provider == "openai_compatible" else self._command(messages)
+        text, reported = self._http(messages) if self.provider == "openai_compatible" else (self._command(messages), None)
         text = _THINK.sub("", text).strip()
         if not text:
             raise ModelError("model returned an empty response", retryable=True)
-        return text
+        if reported:
+            usage = {"prompt_tokens": reported[0], "completion_tokens": reported[1], "estimated": False}
+        else:
+            usage = {"prompt_tokens": (sum(len(m.get("content") or "") for m in messages) + 3) // 4,
+                     "completion_tokens": (len(text) + 3) // 4, "estimated": True}
+        return text, usage
 
     def _http(self, messages):
         body = {"model": self.model, "messages": messages,
@@ -131,12 +141,17 @@ class ModelAdapter:
         except OSError as e:  # URLError, timeouts, connection resets
             raise ModelError("cannot reach model '%s': %s" % (self.alias, self._redact(str(e))), retryable=True)
         try:
-            content = json.loads(raw)["choices"][0]["message"]["content"]
+            data = json.loads(raw)
+            content = data["choices"][0]["message"]["content"]
         except (ValueError, KeyError, IndexError, TypeError):
             raise ModelError("malformed response from model '%s'" % self.alias, retryable=True)
         if not isinstance(content, str):
             raise ModelError("model '%s' returned non-text content" % self.alias, retryable=True)
-        return content
+        reported = None
+        u = data.get("usage") if isinstance(data, dict) else None
+        if isinstance(u, dict) and isinstance(u.get("prompt_tokens"), int) and isinstance(u.get("completion_tokens"), int):
+            reported = (u["prompt_tokens"], u["completion_tokens"])
+        return content, reported
 
     def _command(self, messages):
         payload = json.dumps({"messages": messages, "max_tokens": self.max_output_tokens,
@@ -184,6 +199,17 @@ class ModelRegistry:
             return {"alias": None, "model": None}
         conf = (self.cfg.get("models") or {}).get(alias) or {}
         return {"alias": alias, "model": conf.get("model") or conf.get("command") or None}
+
+    def prices(self):
+        """{alias: (USD per million input tokens, USD per million output tokens)}; None for a model with no price set."""
+        out = {}
+        for alias, conf in (self.cfg.get("models") or {}).items():
+            try:
+                i, o = conf.get("price_input_per_million"), conf.get("price_output_per_million")
+                out[alias] = (float(i), float(o)) if i not in (None, "") and o not in (None, "") else None
+            except (TypeError, ValueError, AttributeError):
+                out[alias] = None
+        return out
 
     def check(self, roles):
         """Raise ConfigError early if any listed role can't be served."""

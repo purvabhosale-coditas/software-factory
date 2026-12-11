@@ -1,9 +1,13 @@
 """Command line interface.
 
   factory <repo> init
-  factory <repo> run "<feature>" [--verify "<cmd>" ...]
+  factory <repo> run "<feature>" [--verify "<cmd>" ...] [--now]
+        (if the factory is already running its limit of jobs, the request is queued instead; --now runs it anyway)
+  factory <repo> submit "<feature>" [--verify "<cmd>" ...]     add a request to the queue
+  factory worker [--watch]                                      run queued requests (several workers may run at once)
   factory next [--repo <repo>] [--verify "<cmd>" ...]
   factory status
+  factory report                                                write and print the status report (status.json / status.md)
   factory resume [<job-id>]
   factory approve <job-id>
   factory rework <job-id> "<note>"
@@ -15,10 +19,18 @@ import sys
 
 from .gitops import GitError
 from .model_adapter import ConfigError, ModelError
+from . import status_report
 from .orchestrator import ROLES, Factory, FactoryError
 
-COMMANDS = {"next", "status", "resume", "approve", "rework", "doctor", "help"}
-REPO_COMMANDS = {"init", "run"}
+COMMANDS = {"next", "status", "resume", "approve", "rework", "doctor", "help", "worker", "report"}
+REPO_COMMANDS = {"init", "run", "submit"}
+
+
+def _pop_switch(args, flag):
+    found = flag in args
+    while flag in args:
+        args.remove(flag)
+    return found
 
 
 def _pop_flag(args, flag):
@@ -37,6 +49,12 @@ def _print_job(job):
     print("%-28s %-13s %-12s r%s/%s  tests:%-9s decision:%-8s" % (
         job["id"], job["stage"], job["status"], job["round"], job["round_limit"], job["test_execution"], job["decision"]))
     print("    reviews: %s" % rev)
+    if job.get("pr_url"):
+        print("    pull request: %s" % job["pr_url"])
+    u = job.get("usage") or {}
+    if u.get("calls"):
+        from .usage import money
+        print("    model calls: %d, cost: %s" % (u["calls"], money(u)))
     if job.get("reason"):
         print("    reason:  %s" % job["reason"])
 
@@ -59,6 +77,7 @@ def main(argv=None):
         f = Factory()
         verify = _pop_flag(args, "--verify")
         repo_flag = _pop_flag(args, "--repo")
+        now_switch, watch_switch = _pop_switch(args, "--now"), _pop_switch(args, "--watch")
         if args[0] in COMMANDS:
             cmd, repo = args[0], (repo_flag[0] if repo_flag else None)
             rest = args[1:]
@@ -82,14 +101,45 @@ def main(argv=None):
                 _print_job(j)
             if interrupted:
                 print("\ninterrupted jobs found: %s (run 'factory resume')" % ", ".join(interrupted))
+            reqs, active = f.queue.snapshot()
+            open_reqs = [e for e in reqs if e["status"] in ("queued", "running", "interrupted")]
+            if open_reqs:
+                print("\nqueue (%d running now, limit %d):" % (active, f.queue_limits()[0]))
+                for e in open_reqs:
+                    print("  %-7s %-11s %s%s" % (e["id"], e["status"], e["feature"][:70], ("  -> " + e["job"]) if e.get("job") else ""))
             return 0
+        if cmd == "report":
+            rep = f.report_now()
+            if rep is None:
+                raise FactoryError("could not build the status report (see the message above)")
+            print(status_report.render_text(rep), end="")
+            print("(written to %s and %s)" % (os.path.join(f.fdir, "status.md"), os.path.join(f.fdir, "status.json")))
+            return 0
+        if cmd == "worker":
+            f.recover()
+            print("worker started (max %d job(s) at once across all workers)%s" % (f.queue_limits()[0], "; watching for new requests" if watch_switch else ""))
+            ran = f.work_queue(watch=watch_switch, on_job=_print_job)
+            print("queue empty: %d request(s) processed" % len(ran))
+            return 0 if all(j["status"] in ("completed", "needs-human") for j in ran) else 1
 
         interrupted = f.recover()
         if interrupted and cmd in ("run", "next"):
             print("note: interrupted jobs exist (%s); continue them with 'factory resume'" % ", ".join(interrupted))
+        if cmd == "submit":
+            if not rest:
+                raise FactoryError('usage: factory <repo> submit "<feature>"')
+            entry, position = f.submit_request(repo, rest[0], verify or None)
+            print("queued %s (position %d). Start a worker to process it: factory worker" % (entry["id"], position))
+            return 0
         if cmd == "run":
             if not rest:
                 raise FactoryError('usage: factory <repo> run "<feature>"')
+            if not now_switch and not f.has_capacity():
+                entry, position = f.submit_request(repo, rest[0], verify or None)
+                print("The factory is already running %d job(s) (limit %d), so this request was queued as %s (position %d).\n"
+                      "A worker will run it: factory worker   (or run it right now anyway: add --now)"
+                      % (f.queue.active_count(), f.queue_limits()[0], entry["id"], position))
+                return 0
             job = f.run_feature(repo, rest[0], verify or None)
         elif cmd == "next":
             job = f.run_next(_repo_for_next(f, repo), verify or None)
