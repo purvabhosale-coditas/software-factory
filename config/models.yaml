@@ -10,6 +10,12 @@
 # providers above (or write a small wrapper script and use `command`). Nothing here has been tested against a
 # real model yet: run `python factory.py doctor` to check connectivity.
 # API keys are never stored here: api_key_env names the environment variable that holds the key.
+#
+# Cost in the status report: add the model's USD price per million tokens to an alias, e.g.
+#     price_input_per_million: 0.50
+#     price_output_per_million: 1.50
+# Tokens are the backend's own `usage` numbers when it returns them, else estimated from text length (and labelled so).
+# A model with no price makes the cost "unpriced"; it is never counted as free.
 
 models:
   model_a:

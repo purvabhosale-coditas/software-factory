@@ -11,17 +11,19 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from core import gitops, miniyaml, validators  # noqa: E402
+from core import browser_check, delivery, filelock, gitops, miniyaml, status_report, testcounts, usage, validators  # noqa: E402
 from core.agent_runner import fit_messages, parse_action  # noqa: E402
 from core.execution import Sandbox, check_command, is_test_path  # noqa: E402
 from core.model_adapter import ConfigError, ModelAdapter, ModelError, ModelRegistry  # noqa: E402
@@ -266,6 +268,425 @@ class TestDiscovery(unittest.TestCase):
         self.assertTrue(facts["standards"]["potato_login"]["feature_matches"])
 
 
+# --------------------------------------------------------------------------- test-coverage rules and browser check
+SPEC_FOR_COVERAGE = "## Acceptance criteria\nAC-1: a\nAC-2: b\n- **AC-10**: c\n"
+SCENARIO_LINES = ("Positive: tests/test_a.py::test_ok\nNegative: tests/test_a.py::test_bad\nBoundary: tests/test_a.py::test_max\n"
+                  "Invalid input: tests/test_a.py::test_invalid\nError handling: tests/test_a.py::test_err\n"
+                  "Empty values: tests/test_a.py::test_empty\nNull values: tests/test_a.py::test_none\n"
+                  "Duplicates: tests/test_a.py::test_dupes\nLarge inputs: tests/test_a.py::test_big\n"
+                  "Unexpected values: tests/test_a.py::test_odd\n")
+
+
+def report(coverage, scenarios=SCENARIO_LINES):
+    return ("## Summary\nx\n## Tests created\nx\n## Coverage\n%s\n## Scenario coverage\n%s\n## Execution results\nx\n## Gaps\nnone\n"
+            % (coverage, scenarios))
+
+
+class TestCoverageRules(unittest.TestCase):
+    FULL = "AC-1 -> tests/test_a.py::test_one\nAC-2 -> tests/test_a.py::test_two\nAC-10 -> tests/test_a.py::test_ten\n"
+
+    def test_every_ac_needs_a_named_test(self):
+        self.assertEqual(validators.testagent_semantic_errors(report(self.FULL), SPEC_FOR_COVERAGE), [])
+        errs = validators.coverage_errors(report("AC-1 -> tests/test_a.py::test_one\nAC-10 -> tests/test_a.py::test_ten"), SPEC_FOR_COVERAGE)
+        self.assertEqual(len(errs), 1)
+        self.assertIn("AC-2", errs[0])
+
+    def test_ac_id_is_matched_exactly_not_as_a_prefix(self):
+        # AC-10 is mapped but AC-1 is not: "AC-10" must not satisfy AC-1
+        errs = validators.coverage_errors(report("AC-10 -> tests/test_a.py::test_ten\nAC-2 -> tests/test_a.py::test_two"), SPEC_FOR_COVERAGE)
+        self.assertEqual(len(errs), 1)
+        self.assertIn("AC-1 ", errs[0] + " ")
+
+    def test_mapping_without_a_test_name_is_rejected(self):
+        errs = validators.coverage_errors(report("AC-1 covered\nAC-2 see above\nAC-10 per spec"), SPEC_FOR_COVERAGE)
+        self.assertEqual(len(errs), 3)
+
+    def test_missing_coverage_section_fails_every_ac(self):
+        self.assertEqual(len(validators.coverage_errors("## Summary\nx\n", SPEC_FOR_COVERAGE)), 3)
+
+    def test_scenario_checklist_needs_every_class(self):
+        lines = SCENARIO_LINES.replace("Duplicates: tests/test_a.py::test_dupes\n", "")
+        errs = validators.scenario_errors(report(self.FULL, lines))
+        self.assertEqual(len(errs), 1)
+        self.assertIn("duplicates", errs[0])
+        self.assertEqual(len(validators.scenario_errors("## Summary\nx\n")), len(validators.SCENARIOS))
+
+    def test_na_needs_a_real_reason(self):
+        ok = SCENARIO_LINES.replace("Boundary: tests/test_a.py::test_max", "Boundary: N/A: the feature has no numeric limits")
+        self.assertEqual(validators.scenario_errors(report(self.FULL, ok)), [])
+        for bad in ("Boundary: N/A", "Boundary: N/A: none", "Boundary: nothing to say"):
+            errs = validators.scenario_errors(report(self.FULL, SCENARIO_LINES.replace("Boundary: tests/test_a.py::test_max", bad)))
+            self.assertEqual(len(errs), 1, bad)
+            self.assertIn("boundary", errs[0])
+
+    def test_scenario_lines_accept_bullets_bold_and_tables(self):
+        styled = ("- **Positive**: tests/test_a.py::test_ok\n1. Negative: tests/test_a.py::test_bad\n| Boundary | tests/test_a.py::test_max |\n"
+                  "* Invalid input: tests/test_a.py::test_invalid\nError handling: tests/test_a.py::test_err\n"
+                  "Empty values: tests/test_a.py::test_empty\nNull values: tests/test_a.py::test_none\n"
+                  "Duplicates: tests/test_a.py::test_dupes\nLarge inputs: tests/test_a.py::test_big\n"
+                  "Unexpected values: tests/test_a.py::test_odd\n")
+        self.assertEqual(validators.scenario_errors(report(self.FULL, styled)), [])
+
+    def test_report_needs_the_scenario_coverage_heading(self):
+        self.assertEqual(validators.v_testagent(report(self.FULL)), [])
+        self.assertTrue(any("Scenario coverage" in e for e in validators.v_testagent(
+            "## Summary\nx\n## Tests created\nx\n## Coverage\nx\n## Execution results\nx\n## Gaps\nx\n")))
+
+    def test_user_facing_spec_needs_screens_and_journeys(self):
+        base = ("## Goal\nx\nUser-facing: yes\n## Acceptance criteria\nAC-1: a\n## Scenarios\nx\n## Regression risks\nx\n## Open questions\nx\n")
+        errs = validators.v_spec(base)
+        self.assertTrue(any("Screens" in e for e in errs) and any("User journeys" in e for e in errs))
+        full = base + "## Screens\nS-1: /x (new) - page\n## User journeys\nJ-1 (AC-1): 1. open /x. Result: it loads\n"
+        self.assertEqual(validators.v_spec(full), [])
+        self.assertEqual(validators.v_spec(base.replace("yes", "no")), [])
+        self.assertEqual(validators.v_spec(SPEC), [])
+
+
+def good_plan():
+    return {"screens": [{"id": "S-1", "path": "/new", "changed": True, "compare_with": "S-9"},
+                        {"id": "S-9", "path": "/old", "changed": False}],
+            "journeys": [{"id": "J-1", "name": "open", "steps": [{"do": "goto", "path": "/new"},
+                                                                 {"do": "click", "role": "button", "name": "Go"},
+                                                                 {"do": "expect_visible", "text": "Done"}]}]}
+
+
+class TestBrowserPlan(unittest.TestCase):
+    def test_good_plan_is_valid(self):
+        self.assertEqual(browser_check.validate_plan(good_plan(), SPEC_UI), [])
+
+    def errors(self, mutate, spec=None):
+        plan = good_plan()
+        mutate(plan)
+        return browser_check.validate_plan(plan, SPEC_UI if spec is None else spec)
+
+    def test_structure_errors(self):
+        self.assertTrue(browser_check.validate_plan([], ""))
+        self.assertTrue(self.errors(lambda p: p.update(screens=[])))
+        self.assertTrue(self.errors(lambda p: p.update(journeys=[])))
+        self.assertTrue(self.errors(lambda p: p["screens"][0].update(path="new")))
+        self.assertTrue(self.errors(lambda p: p["journeys"][0].update(steps=[])))
+
+    def test_step_errors(self):
+        self.assertTrue(any("unknown action" in e for e in self.errors(lambda p: p["journeys"][0]["steps"].append({"do": "teleport"}))))
+        self.assertTrue(any("needs a target" in e for e in self.errors(lambda p: p["journeys"][0]["steps"].append({"do": "click"}))))
+        self.assertTrue(any("missing 'value'" in e for e in self.errors(
+            lambda p: p["journeys"][0]["steps"].append({"do": "fill", "label": "Email"}))))
+        self.assertTrue(any("missing 'path'" in e for e in self.errors(lambda p: p["journeys"][0]["steps"].append({"do": "goto"}))))
+        self.assertEqual(self.errors(lambda p: p["journeys"][0]["steps"].append({"do": "press", "key": "Tab"})), [])
+
+    def test_changed_screen_must_name_an_existing_screen_to_compare_with(self):
+        self.assertTrue(self.errors(lambda p: p["screens"][0].pop("compare_with")))
+        self.assertTrue(self.errors(lambda p: p["screens"][0].update(compare_with="S-404")))
+        self.assertTrue(self.errors(lambda p: p["screens"][0].update(compare_with="S-1")))  # compares with itself (changed)
+        self.assertTrue(self.errors(lambda p: p["screens"][0].update(compare_with="none")))  # no reason given
+        self.assertEqual(self.errors(lambda p: p["screens"][0].update(compare_with="none", compare_reason="the app has no other screens")), [])
+
+    def test_plan_must_cover_the_specs_screens_and_journeys(self):
+        errs = self.errors(lambda p: (p["screens"].pop(0), p["screens"][0].update(compare_with=None)))
+        self.assertTrue(any("spec screen S-1" in e for e in errs))
+        errs = self.errors(lambda p: p["journeys"][0].update(id="J-7"))
+        self.assertTrue(any("spec journey J-1" in e for e in errs))
+
+    def test_service_commands_follow_the_command_policy(self):
+        self.assertTrue(any("refused" in e for e in self.errors(lambda p: p.update(services=[{"command": "npm install && npm run dev"}]))))
+        self.assertTrue(any("refused" in e for e in self.errors(lambda p: p.update(services=[{"command": "git push origin main"}]))))
+        self.assertTrue(self.errors(lambda p: p.update(services=[{"name": "x"}])))
+        self.assertEqual(self.errors(lambda p: p.update(services=[{"command": "npm run dev", "cwd": "frontend"}])), [])
+
+    def test_invalid_ignore_regex_is_rejected(self):
+        self.assertTrue(self.errors(lambda p: p.update(ignore={"console": ["("]})))
+
+    def test_plan_file_errors(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "browser-plan.json")
+        self.assertTrue(any("required" in e for e in browser_check.plan_file_errors(path, SPEC_UI)))
+        write(path, "{not json")
+        self.assertTrue(any("not valid JSON" in e for e in browser_check.plan_file_errors(path, SPEC_UI)))
+        write(path, json.dumps(good_plan()))
+        self.assertEqual(browser_check.plan_file_errors(path, SPEC_UI), [])
+
+
+class TestBrowserHelpers(unittest.TestCase):
+    def test_services_come_from_the_plan_or_the_repository_run_command(self):
+        facts = {"commands": [{"kind": "run", "command": "uv run dev", "cwd": "backend", "tool_available": True},
+                              {"kind": "run", "command": "npm run dev", "cwd": "frontend", "tool_available": True},
+                              {"kind": "test", "command": "pytest", "cwd": "backend", "tool_available": True}]}
+        svc = browser_check.resolve_services({}, facts)
+        self.assertEqual([(s["command"], s["cwd"], s["base"]) for s in svc], [("npm run dev", "frontend", True)])
+        own = browser_check.resolve_services({"services": {"command": "python -m http.server 9", "name": "web x!"}}, facts)
+        self.assertEqual((own[0]["command"], own[0]["name"], own[0]["base"]), ("python -m http.server 9", "webx", True))
+        with self.assertRaises(browser_check.BrowserUnavailable):
+            browser_check.resolve_services({}, {"commands": [{"kind": "test", "command": "pytest", "cwd": ".", "tool_available": True}]})
+
+    def test_url_from_dev_server_output(self):
+        self.assertEqual(browser_check.url_from_log("  VITE ready\n  \x1b[32m➜\x1b[0m  Local:   http://localhost:5173/\n"), "http://localhost:5173")
+        self.assertEqual(browser_check.url_from_log("listening on http://0.0.0.0:3000"), "http://127.0.0.1:3000")
+        self.assertIsNone(browser_check.url_from_log("compiling..."))
+
+
+def shot(vp, sid, **kw):
+    e = {"viewport": vp, "id": sid, "path": "/" + sid, "status": 200, "load_error": None, "screenshot": "%s-%s.png" % (vp, sid),
+         "overflow": {"horizontal": False}, "console": [], "page_errors": [], "failed_requests": [],
+         "a11y": {"engine": "axe-core", "violations": []}}
+    e.update(kw)
+    return e
+
+
+def journey(vp, jid, ok=True, **kw):
+    e = {"viewport": vp, "id": jid, "ok": ok, "steps": [{"i": 1, "do": "goto", "ok": ok, "error": None if ok else "boom"}],
+         "console": [], "page_errors": [], "failed_requests": []}
+    e.update(kw)
+    return e
+
+
+def clean_results(plan):
+    return {"screens": [shot(v["name"], s["id"]) for v in browser_check.VIEWPORTS for s in plan["screens"]],
+            "journeys": [journey(v["name"], j["id"]) for v in browser_check.VIEWPORTS for j in plan["journeys"]]}
+
+
+class TestBrowserEvaluate(unittest.TestCase):
+    def setUp(self):
+        self.plan = good_plan()
+
+    def evaluate(self, mutate=None, plan=None):
+        results = clean_results(plan or self.plan)
+        if mutate:
+            mutate(results)
+        return browser_check.evaluate(results, plan or self.plan)[0]
+
+    def sev(self, findings, category):
+        return sorted(f["severity"] for f in findings if f["category"] == category)
+
+    def test_clean_run_has_no_findings(self):
+        self.assertEqual(self.evaluate(), [])
+
+    def test_phone_overflow_is_high_desktop_is_medium(self):
+        def m(r):
+            bad = {"horizontal": True, "scrollWidth": 800, "viewportWidth": 390, "offenders": [{"selector": "div.wide", "right": 800}]}
+            r["screens"][0]["overflow"] = bad                           # phone S-1
+            r["screens"][2]["overflow"] = dict(bad, viewportWidth=1440)  # desktop S-1
+        self.assertEqual(self.sev(self.evaluate(m), "overflow"), ["HIGH", "MEDIUM"])
+
+    def test_missing_viewport_meta_is_reported_on_phone_only(self):
+        def m(r):
+            r["screens"][0]["overflow"] = {"horizontal": False, "viewportMeta": False}  # phone S-1
+            r["screens"][2]["overflow"] = {"horizontal": False, "viewportMeta": False}  # desktop S-1: not a problem there
+            r["screens"][1]["overflow"] = {"horizontal": False, "viewportMeta": True}   # phone S-9 has the tag
+        self.assertEqual(self.sev(self.evaluate(m), "responsive"), ["MEDIUM"])
+
+    def test_console_and_page_errors(self):
+        def m(r):
+            r["screens"][0]["console"] = [{"type": "error", "text": "TypeError: x is undefined"},
+                                          {"type": "error", "text": "Failed to load resource: the server responded with 404"}]
+            r["screens"][1]["page_errors"] = ["Uncaught ReferenceError: y"]
+        f = self.evaluate(m)
+        self.assertEqual(self.sev(f, "console"), ["HIGH", "MEDIUM"])  # the "Failed to load resource" line is the network finding's job
+
+    def test_network_severities(self):
+        def m(r):
+            r["screens"][0]["failed_requests"] = [
+                {"url": "http://a/api", "method": "GET", "status": 500}, {"url": "http://a/x", "method": "GET", "status": 404},
+                {"url": "http://a/me", "method": "GET", "status": 401}, {"url": "http://a/favicon.ico", "method": "GET", "status": 404},
+                {"url": "http://a/y", "method": "POST", "status": None, "failure": "net::ERR_CONNECTION_REFUSED"},
+                {"url": "http://a/z", "method": "GET", "status": None, "failure": "net::ERR_ABORTED"}]
+        self.assertEqual(self.sev(self.evaluate(m), "network"), ["HIGH", "LOW", "LOW", "MEDIUM", "MEDIUM"])
+
+    def test_accessibility_impacts(self):
+        def m(r):
+            r["screens"][0]["a11y"]["violations"] = [
+                {"id": "image-alt", "impact": "critical", "help": "Images need alt", "nodes": 2, "targets": ["img"]},
+                {"id": "region", "impact": "moderate", "help": "Use landmarks", "nodes": 1, "targets": ["div"]},
+                {"id": "x", "impact": "minor", "help": "minor", "nodes": 1, "targets": []}]
+        self.assertEqual(self.sev(self.evaluate(m), "a11y"), ["HIGH", "LOW", "MEDIUM"])
+
+    def test_keyboard_findings(self):
+        def m(r):
+            r["screens"][2]["keyboard"] = {"unreachable": ['div "Fake button"'], "trap": True, "trap_on": "input#a",
+                                           "no_focus_indicator": ["a.link"]}
+        self.assertEqual(self.sev(self.evaluate(m), "keyboard"), ["HIGH", "HIGH", "MEDIUM"])
+
+    def test_failed_and_missing_journeys_and_screens(self):
+        def m(r):
+            r["journeys"][0] = journey("phone", "J-1", ok=False)   # phone J-1 fails
+            r["journeys"].pop(1)                                    # desktop J-1 never ran
+            r["screens"].pop(0)                                     # phone S-1 has no result
+        f = self.evaluate(m)
+        self.assertEqual(self.sev(f, "journey"), ["HIGH", "HIGH"])
+        self.assertEqual(self.sev(f, "screenshot"), ["HIGH"])
+
+    def test_journey_runtime_errors_count_too(self):
+        def m(r):
+            r["journeys"][0]["failed_requests"] = [{"url": "http://a/api", "method": "POST", "status": 502}]
+        self.assertEqual(self.sev(self.evaluate(m), "network"), ["HIGH"])
+
+    def test_missing_screenshot_and_load_error(self):
+        def m(r):
+            r["screens"][0].update(screenshot=None, load_error="net::ERR_CONNECTION_REFUSED")
+        f = self.evaluate(m)
+        self.assertEqual(self.sev(f, "load"), ["HIGH"])
+        self.assertEqual(self.sev(f, "screenshot"), ["HIGH"])
+
+    def test_ignore_list_waives_and_reports_it(self):
+        plan = good_plan()
+        plan["ignore"] = {"console": ["ResizeObserver"], "requests": ["/analytics"]}
+        results = clean_results(plan)
+        results["screens"][0]["console"] = [{"type": "error", "text": "ResizeObserver loop limit exceeded"}]
+        results["screens"][0]["failed_requests"] = [{"url": "http://a/analytics", "method": "POST", "status": 500}]
+        findings, waived = browser_check.evaluate(results, plan)
+        self.assertEqual(findings, [])
+        self.assertEqual(len(waived), 2)
+
+    def test_style_differences_with_the_compared_screen_are_low(self):
+        def m(r):
+            same = {"button": {"font-size": "14px", "border-radius": "4px"}}
+            r["screens"][2]["fingerprint"] = {"button": {"font-size": "16px", "border-radius": "4px"}}  # desktop S-1
+            r["screens"][3]["fingerprint"] = same                                                         # desktop S-9
+        f = self.evaluate(m)
+        self.assertEqual(self.sev(f, "consistency"), ["LOW"])
+        self.assertIn("font-size", f[0]["title"])
+
+
+class TestBrowserRun(unittest.TestCase):
+    """Orchestration with a fake runner (a Python script instead of Node + Playwright): proves the app is started and
+    stopped, the plan reaches the runner, and results are judged. The real runner is covered by TestRealRunner."""
+    FAKE = ("import json, sys, urllib.request\n"
+            "cfg = json.load(open(sys.argv[1]))\n"
+            "res = {'runner': {'browser': 'fake', 'a11y': 'fake'}, 'unavailable': None, 'screens': [], 'journeys': []}\n"
+            "try:\n    urllib.request.urlopen(cfg['baseUrl'] + '/', timeout=5).read()\n"
+            "except Exception as e:\n    res['unavailable'] = 'app not reachable from the runner: %s' % e\n"
+            "for vp in cfg['viewports']:\n"
+            "    for s in cfg['screens']:\n"
+            "        res['screens'].append({'viewport': vp['name'], 'id': s['id'], 'path': s['path'], 'status': 200, 'load_error': None,\n"
+            "            'screenshot': '%s-%s.png' % (vp['name'], s['id']), 'overflow': {'horizontal': False}, 'console': [],\n"
+            "            'page_errors': [], 'failed_requests': [], 'a11y': {'engine': 'fake', 'violations': []}})\n"
+            "    for j in cfg['journeys']:\n"
+            "        ok = j['id'] != 'J-FAIL'\n"
+            "        res['journeys'].append({'viewport': vp['name'], 'id': j['id'], 'ok': ok, 'console': [], 'page_errors': [],\n"
+            "            'failed_requests': [], 'steps': [{'i': 1, 'do': 'goto', 'ok': ok, 'error': None if ok else 'boom'}]})\n"
+            "json.dump(res, open(cfg['outDir'] + '/results.json', 'w'))\n")
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.ws = os.path.join(self.tmp, "ws")
+        os.makedirs(self.ws)
+        write(os.path.join(self.tmp, "fake_runner.py"), self.FAKE)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.plan = good_plan()
+        self.plan["services"] = [{"name": "web", "base": True, "cwd": ".", "ready_url": "http://127.0.0.1:%d/" % self.port,
+                                  "command": '"%s" -m http.server %d --bind 127.0.0.1' % (PY, self.port)}]
+        self.cfg = browser_check.settings({"browser": {"node_command": PY, "runner": os.path.join(self.tmp, "fake_runner.py"),
+                                                       "start_timeout_seconds": 30, "run_timeout_seconds": 60}})
+
+    def run_check(self, plan=None, cfg=None):
+        path = os.path.join(self.tmp, "browser-plan.json")
+        write(path, json.dumps(plan or self.plan))
+        return browser_check.run(path, SPEC_UI, self.ws, os.path.join(self.tmp, "out"), {}, cfg or self.cfg, log=lambda m: None)
+
+    def test_passes_and_stops_the_app(self):
+        res = self.run_check()
+        self.assertEqual((res["overall"], res["findings"]), ("passed", []), res.get("reason"))
+        self.assertEqual((res["screens_checked"], res["journeys_run"]), (4, 2))
+        self.assertEqual(res["base_url"], "http://127.0.0.1:%d" % self.port)
+        for _ in range(20):  # the process tree is killed in the background
+            if not browser_check._http_ok("http://127.0.0.1:%d/" % self.port):
+                break
+            time.sleep(0.25)
+        self.assertFalse(browser_check._http_ok("http://127.0.0.1:%d/" % self.port), "the app was left running")
+
+    def test_failing_journey_fails_the_check(self):
+        self.plan["journeys"].append({"id": "J-FAIL", "steps": [{"do": "goto", "path": "/"}]})
+        res = self.run_check()
+        self.assertEqual(res["overall"], "failed")
+        self.assertEqual({f["category"] for f in res["findings"]}, {"journey"})
+        self.assertEqual(len(res["findings"]), 2)  # phone and desktop
+        self.assertTrue(browser_check.consolidated_lines(res))
+        self.assertIn("J-FAIL", browser_check.render_markdown(res, 1))
+
+    def test_missing_node_is_unavailable_never_a_pass(self):
+        res = self.run_check(cfg=dict(self.cfg, node_command="definitely-not-a-real-node-binary"))
+        self.assertEqual(res["overall"], "unavailable")
+        self.assertIn("Node.js was not found", res["reason"])
+        self.assertEqual(browser_check.consolidated_lines(res), [])
+        self.assertIn("NOT a pass", browser_check.render_markdown(res, 1))
+
+    def test_app_that_never_starts_is_unavailable(self):
+        self.plan["services"][0]["command"] = '"%s" -c "import sys; sys.exit(3)"' % PY
+        res = self.run_check()
+        self.assertEqual(res["overall"], "unavailable")
+        self.assertIn("exited with code 3", res["reason"])
+
+    def test_refused_service_command_fails_plan_validation(self):
+        self.plan["services"][0]["command"] = "git push origin main"
+        res = self.run_check()
+        self.assertEqual(res["overall"], "failed")  # the plan itself is invalid: it is caught before anything starts
+        self.assertTrue(any("refused" in f["title"] for f in res["findings"]))
+
+    def test_invalid_plan_fails_before_starting_anything(self):
+        res = self.run_check(plan={"screens": [], "journeys": []})
+        self.assertEqual(res["overall"], "failed")
+        self.assertTrue(res["findings"])
+
+    def test_runner_that_crashes_is_unavailable(self):
+        write(os.path.join(self.tmp, "crash.py"), "import sys\nsys.exit(9)\n")
+        res = self.run_check(cfg=dict(self.cfg, runner=os.path.join(self.tmp, "crash.py")))
+        self.assertEqual(res["overall"], "unavailable")
+        self.assertIn("no results", res["reason"])
+
+
+class TestRealRunner(unittest.TestCase):
+    """Runs the real Node + Playwright runner. Skipped unless FACTORY_TEST_PLAYWRIGHT_DIR points at a folder whose
+    node_modules contains playwright (with Chromium installed) and Node is on PATH."""
+    NOMETA = '<!doctype html><html lang="en"><head><title>t</title></head><body><h1>No viewport tag</h1></body></html>'
+    PAGE = ('<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>t</title>'
+            '<script>console.error("boom")</script></head><body><h1>Demo</h1>'
+            '<img src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==">'
+            '<div style="width:800px;height:20px;background:#ccc">wide</div><div role="button">Fake button</div>'
+            '<button onclick="document.getElementById(\'out\').textContent=\'Done\'">Go</button><p id="out"></p></body></html>')
+
+    @unittest.skipUnless(os.environ.get("FACTORY_TEST_PLAYWRIGHT_DIR") and shutil.which("node"),
+                         "set FACTORY_TEST_PLAYWRIGHT_DIR (folder with node_modules/playwright) and install Node to run this")
+    def test_real_browser_finds_the_planted_problems(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        write(os.path.join(tmp, "site", "index.html"), self.PAGE)
+        write(os.path.join(tmp, "site", "nometa.html"), self.NOMETA)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        plan = {"services": [{"name": "web", "base": True, "cwd": "site", "ready_url": "http://127.0.0.1:%d/" % port,
+                              "command": '"%s" -m http.server %d --bind 127.0.0.1' % (PY, port)}],
+                "screens": [{"id": "S-1", "path": "/index.html", "changed": True, "compare_with": "none",
+                             "compare_reason": "no other screens exist"},
+                            {"id": "S-2", "path": "/nometa.html", "changed": True, "compare_with": "none",
+                             "compare_reason": "no other screens exist"}],
+                "journeys": [{"id": "J-1", "steps": [{"do": "goto", "path": "/index.html"},
+                                                     {"do": "click", "role": "button", "name": "Go"},
+                                                     {"do": "expect_visible", "text": "Done"}]}]}
+        write(os.path.join(tmp, "browser-plan.json"), json.dumps(plan))
+        old = os.environ.get("NODE_PATH")
+        os.environ["NODE_PATH"] = os.path.join(os.environ["FACTORY_TEST_PLAYWRIGHT_DIR"], "node_modules")
+        self.addCleanup(lambda: os.environ.pop("NODE_PATH", None) if old is None else os.environ.__setitem__("NODE_PATH", old))
+        cfg = browser_check.settings({"browser": {"start_timeout_seconds": 30, "run_timeout_seconds": 180}})
+        res = browser_check.run(os.path.join(tmp, "browser-plan.json"), "", tmp, os.path.join(tmp, "out"), {}, cfg, log=lambda m: None)
+        self.assertNotEqual(res["overall"], "unavailable", res.get("reason"))
+        self.assertEqual(res["overall"], "failed")
+        by = {(f["category"], f["severity"]) for f in res["findings"]}
+        self.assertIn(("overflow", "HIGH"), by)       # 800px block in a 390px viewport (S-1 has the viewport tag)
+        meta = [f for f in res["findings"] if f["category"] == "responsive"]
+        self.assertEqual([f["where"].split()[1] for f in meta], ["S-2"], meta)  # only the page without the viewport tag
+        self.assertIn(("a11y", "HIGH"), by)           # image without alt
+        self.assertIn(("console", "MEDIUM"), by)      # console.error("boom")
+        self.assertIn(("keyboard", "HIGH"), by)       # role=button div that Tab cannot reach
+        self.assertFalse([f for f in res["findings"] if f["category"] == "journey"], "the Go journey should pass")
+        for name in ("phone-S-1.png", "desktop-S-1.png", "journey-phone-J-1.png", "journey-desktop-J-1.png"):
+            with open(os.path.join(tmp, "out", name), "rb") as f:
+                self.assertEqual(f.read(8), b"\x89PNG\r\n\x1a\n", name)
+
+
 # --------------------------------------------------------------------------- stub model server
 CALC_V1 = "def add(a, b):\n    return a + b\n\n\ndef multiply(a, b):\n    return a * b\n"
 CALC_V2 = ("def add(a, b):\n    return a + b\n\n\ndef _check(x):\n    if isinstance(x, bool) or not isinstance(x, (int, float)):\n"
@@ -276,7 +697,19 @@ PROFILE = "\n".join("## " + h + "\nn/a" for h in ("Technology stack", "Architect
 SPEC = ("## Goal\nAdd multiply.\nUser-facing: no\n## Scope\ncalc.py\n## Acceptance criteria\nAC-1: multiply(a, b) returns a*b\n"
         "AC-2: multiply(0, n) is 0\n## Scenarios\npositive, zero\n## Regression risks\nnone\n## Open questions\nNone\n")
 BUILD = "## Summary\nadded multiply\n## Files changed\ncalc.py\n## Acceptance criteria\nAC-1 met\n## Validation\nunittest ok\n"
-TA = "## Summary\ntests\n## Tests created\ntests/test_multiply.py\n## Coverage\nAC-1, AC-2\n## Execution results\n%s\n## Gaps\nnone\n"
+SPEC_UI = ("## Goal\nAdd a multiply page.\nUser-facing: yes\n## Scope\ncalc.py\n## Acceptance criteria\nAC-1: multiply(a, b) returns a*b\n"
+           "AC-2: multiply(0, n) is 0\n## Scenarios\npositive, zero\n## Screens\nS-1: /index.html (new) - the calculator page\n"
+           "## User journeys\nJ-1 (AC-1): 1. the user opens the page 2. sees the directory. Result: the page loads\n"
+           "## Regression risks\nnone\n## Open questions\nNone\n")
+TA = ("## Summary\ntests\n## Tests created\ntests/test_multiply.py\n"
+      "## Coverage\nAC-1 -> tests/test_multiply.py::test_multiply\nAC-2 -> tests/test_multiply.py::test_zero\n"
+      "## Scenario coverage\nPositive: tests/test_multiply.py::test_multiply\n"
+      "Negative: N/A: the function has no rejection path in this version\n"
+      "Boundary: tests/test_multiply.py::test_zero\nInvalid input: N/A: types are not validated in this version\n"
+      "Error handling: N/A: the function raises no errors in this version\nEmpty values: N/A: no collection arguments are accepted\n"
+      "Null values: N/A: None is not a supported operand here\nDuplicates: N/A: duplicates are not meaningful here\n"
+      "Large inputs: tests/test_multiply.py::test_zero\nUnexpected values: N/A: unexpected types are out of scope\n"
+      "## Execution results\n%s\n## Gaps\nnone\n")
 
 
 def act(**a):
@@ -301,6 +734,7 @@ class Stub:
     def __init__(self):
         self.calls, self.fail_roles = [], set()
         self.security_mode, self.approver_mode = "round1_changes", "approve"
+        self.ui, self.plan = False, None  # ui: the spec says User-facing: yes; plan: browser-plan.json the Test Agent writes
         stub = self
 
         class H(BaseHTTPRequestHandler):
@@ -338,7 +772,7 @@ class Stub:
         if role == "repository_discovery":
             s = [act(action="read_file", path="@job/facts.json"), put("@job/repository-profile.md", PROFILE), FIN]
         elif role == "spec_writer":
-            s = [act(action="read_file", path="@job/repository-profile.md"), put("@job/spec.md", SPEC), FIN]
+            s = [act(action="read_file", path="@job/repository-profile.md"), put("@job/spec.md", SPEC_UI if self.ui else SPEC), FIN]
         elif role == "builder" and "REWORK" in task:
             s = [act(action="read_file", path="@job/round-1/consolidated-findings.md"), put("calc.py", CALC_V2),
                  put("@job/build.md", BUILD + "## Round 1 rework\nvalidated input\n"), commit("validate input"), FIN]
@@ -346,12 +780,14 @@ class Stub:
             s = [act(action="read_file", path="calc.py"), put("calc.py", CALC_V1), put("@job/build.md", BUILD),
                  commit("add multiply"), FIN]
         elif role == "test_agent" and "WRITE mode" in task:
-            s = [put("tests/test_multiply.py", TEST_CODE), put("@job/test-agent.md", TA % "not yet executed against the implementation"),
-                 commit("add multiply tests"), FIN]
+            s = [put("tests/test_multiply.py", TEST_CODE), put("@job/test-agent.md", TA % "not yet executed against the implementation")]
+            if self.ui:
+                s.append(put("@job/browser-plan.json", json.dumps(self.plan)))
+            s += [commit("add multiply tests"), FIN]
         elif role == "test_agent":
             s = [act(action="run", command=unittest_cmd), put("@job/test-agent.md", TA % "ran unittest discover: exit 0"), FIN]
         elif role == "approver":
-            text = ("APPROVE\n\n## Reason\nall reviews pass and tests ran" if stub.approver_mode == "approve"
+            text = ("APPROVE\n\n## Reason\nall reviews pass and tests ran" if self.approver_mode == "approve"
                     else "ESCALATE\n\n## Reason\na human should look at this")
             s = [act(action="read_file", path="@job/spec.md"), put("@job/decision.md", text), FIN]
         else:  # reviewers
@@ -359,9 +795,9 @@ class Stub:
             rnd, key = int(m.group(1)), m.group(2)
             verdict = "PASS"
             if key == "security":
-                if stub.security_mode == "garbage":
+                if self.security_mode == "garbage":
                     return "I think it is fine, no further comment."
-                if stub.security_mode == "always_changes" or (stub.security_mode == "round1_changes" and rnd == 1):
+                if self.security_mode == "always_changes" or (self.security_mode == "round1_changes" and rnd == 1):
                     verdict = "CHANGES"
             s = [act(action="read_file", path="@job/spec.md"), put("@job/round-%d/review-%s.md" % (rnd, key), review(verdict)), FIN]
         return s[min(step, len(s) - 1)]
@@ -380,6 +816,202 @@ def make_factory(stub, tmp):
 
 
 VERIFY = ['"%s" -m unittest discover -s tests -t .' % PY]
+
+
+class TestDelivery(unittest.TestCase):
+    def test_settings_defaults_and_validation(self):
+        cfg = delivery.settings({})
+        self.assertEqual((cfg["mode"], cfg["remote"], cfg["draft"]), ("merge", "origin", False))
+        cfg = delivery.settings({"delivery": {"mode": "Pull-Request", "draft": "true", "gh_command": "gh"}})
+        self.assertEqual((cfg["mode"], cfg["draft"], cfg["gh_argv"]), ("pull_request", True, ["gh"]))
+        with self.assertRaises(delivery.DeliveryError):
+            delivery.settings({"delivery": {"mode": "push-to-main"}})
+
+    def test_only_factory_branches_are_ever_pushed(self):
+        for bad in ("main", "develop", "feature/x"):
+            with self.assertRaises(gitops.GitError):
+                gitops.push_branch(os.getcwd(), "origin", bad)
+
+    def test_title_is_one_line_and_bounded(self):
+        self.assertEqual(delivery.pr_title("Add   a\nthing"), "Add a thing")
+        self.assertLessEqual(len(delivery.pr_title("x " * 100)), 72)
+
+    def test_body_lists_evidence_and_no_secrets(self):
+        meta = {"id": "001-demo", "feature": "Add demo"}
+        body = delivery.pr_body(meta, ["AC-1: it works"], "all good", [{"round": 1, "reviews": {"qa": "PASS", "ux": "not_required"}}],
+                                "passed", "not_required", None)
+        for text in ("Add demo", "AC-1: it works", "qa PASS", "Test execution: **passed**", "Approved by the automatic approver", "read the diff"):
+            self.assertIn(text, body)
+        self.assertNotIn("ux", body.split("Round 1 reviews:")[1].split("\n")[0])
+
+
+WORKER = r'''
+import json, os, sys
+sys.path.insert(0, %(root)r)
+from core.filelock import FileLock
+from core.orchestrator import Board
+mode, path, n, tag = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+if mode == "counter":
+    for _ in range(n):
+        with FileLock(path + ".lock", timeout=60):
+            v = int(open(path).read() or 0) if os.path.exists(path) else 0
+            open(path, "w").write(str(v + 1))
+else:
+    board = Board(path)
+    for i in range(n):
+        jid = "%%s-%%d" %% (tag, i)
+        board.add({"id": jid, "status": "in_progress", "stage": "queued", "n": 0})
+        for k in range(3):
+            board.patch(jid, lambda j, k=k: j.update(n=j["n"] + 1))
+'''
+
+
+class TestFileLock(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.script = os.path.join(self.tmp, "worker.py")
+        write(self.script, WORKER % {"root": ROOT})
+
+    def spawn(self, mode, path, n, count=4):
+        procs = [subprocess.Popen([PY, self.script, mode, path, str(n), "p%d" % i]) for i in range(count)]
+        self.assertEqual([p.wait(timeout=300) for p in procs], [0] * count)
+
+    def test_read_modify_write_is_exclusive_across_processes(self):
+        counter = os.path.join(self.tmp, "counter.txt")
+        self.spawn("counter", counter, 25)
+        self.assertEqual(int(read(counter)), 100)  # no lost update
+
+    def test_board_updates_from_several_processes_are_never_lost(self):
+        path = os.path.join(self.tmp, "board.json")
+        self.spawn("board", path, 8)
+        jobs = json.loads(read(path))["jobs"]
+        self.assertEqual(len(jobs), 32)
+        self.assertEqual(len({j["id"] for j in jobs}), 32)
+        self.assertTrue(all(j["n"] == 3 for j in jobs))
+
+    def test_reentrant_in_one_process_and_times_out_when_held_elsewhere(self):
+        path = os.path.join(self.tmp, "x.lock")
+        with filelock.FileLock(path):
+            with filelock.FileLock(path):
+                self.assertTrue(os.path.exists(path))
+            self.assertTrue(os.path.exists(path))
+        self.assertFalse(os.path.exists(path))
+        holder = subprocess.Popen([PY, "-c", "import sys,time;open(sys.argv[1],'w').write(str(__import__('os').getpid()));time.sleep(30)", path])
+        self.addCleanup(holder.kill)
+        deadline = time.time() + 10
+        while not os.path.exists(path) and time.time() < deadline:
+            time.sleep(0.05)
+        with self.assertRaises(filelock.LockTimeout):
+            with filelock.FileLock(path, timeout=0.5):
+                pass
+
+    def test_a_lock_left_by_a_dead_process_is_taken_over(self):
+        path = os.path.join(self.tmp, "dead.lock")
+        gone = subprocess.Popen([PY, "-c", "pass"])
+        gone.wait()
+        write(path, str(gone.pid))
+        with filelock.FileLock(path, timeout=5):
+            pass
+        write(path, str(os.getpid()))   # a leftover of our own pid (crashed thread) is stale too
+        with filelock.FileLock(path, timeout=5):
+            pass
+        self.assertFalse(os.path.exists(path))
+
+
+class TestTestCounts(unittest.TestCase):
+    def check(self, text, passed, failed, skipped=0):
+        r = testcounts.parse(text)
+        self.assertIsNotNone(r, text)
+        self.assertEqual((r["passed"], r["failed"], r["skipped"], r["total"]), (passed, failed, skipped, passed + failed + skipped))
+
+    def test_runners(self):
+        self.check("....\nRan 16 tests in 0.004s\n\nOK\n", 16, 0)
+        self.check("Ran 16 tests in 0.1s\n\nFAILED (failures=2, errors=1, skipped=1)\n", 12, 3, 1)
+        self.check("Ran 5 tests in 0.1s\n\nOK (skipped=2)\n", 3, 0, 2)
+        self.check("=== 2 failed, 14 passed, 1 skipped in 0.31s ===", 14, 2, 1)
+        self.check("16 passed in 0.02s", 16, 0)
+        self.check("Tests:       1 failed, 2 skipped, 14 passed, 17 total\nTime: 1s", 14, 1, 2)
+        self.check("      Tests  2 failed | 14 passed | 1 skipped (17)\n", 14, 2, 1)
+        self.check("  14 passing (30ms)\n  2 failing\n  1 pending\n", 14, 2, 1)
+        self.check("[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.1 s\n[INFO] Tests run: 16, Failures: 2, Errors: 1, Skipped: 1\n", 12, 3, 1)
+
+    def test_unrecognised_output_is_none_not_a_guess(self):
+        for text in ("", "ok  \texample.com/pkg\t0.2s\n", "Ran 3 tests in 0.1s\n"):
+            self.assertIsNone(testcounts.parse(text), text)
+
+    def test_combine(self):
+        a, b = testcounts.parse("Ran 4 tests in 1s\n\nOK\n"), testcounts.parse("2 failed, 3 passed in 1s")
+        self.assertEqual(testcounts.combine([a, None, b]), {"passed": 7, "failed": 2, "skipped": 0, "total": 9})
+        self.assertIsNone(testcounts.combine([None, None]))
+
+
+class TestUsage(unittest.TestCase):
+    PRICES = {"a": (1.0, 2.0), "b": None}
+
+    def test_cost_from_prices_and_never_free_when_unpriced(self):
+        recs = [{"alias": "a", "prompt_tokens": 1_000_000, "completion_tokens": 500_000}]
+        s = usage.summarize(recs, self.PRICES)
+        self.assertEqual((s["cost_usd"], s["cost_complete"], s["calls"]), (2.0, True, 1))
+        self.assertEqual(usage.money(s), "$2.00 so far")
+        s = usage.summarize(recs + [{"alias": "b", "prompt_tokens": 10, "completion_tokens": 10, "estimated": True}], self.PRICES)
+        self.assertEqual((s["cost_usd"], s["cost_complete"]), (2.0, False))
+        self.assertIn("some models unpriced", usage.money(s))
+        self.assertIn("1 of 2 calls estimated", usage.money(s))
+        s = usage.summarize([{"alias": "b", "prompt_tokens": 1500, "completion_tokens": 500}], self.PRICES)
+        self.assertIsNone(s["cost_usd"])
+        self.assertEqual(usage.money(s), "unpriced (2,000 tokens)")
+        self.assertEqual(usage.summarize([], self.PRICES)["cost_usd"], 0.0)
+
+    def test_merge_and_roundtrip_through_the_jsonl_file(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "j", "usage.jsonl")
+        usage.record(path, alias="a", prompt_tokens=100, completion_tokens=50, estimated=False)
+        usage.record(path, alias="a", prompt_tokens=10, completion_tokens=5, estimated=True)
+        with open(path, "a") as f:
+            f.write("not json\n")
+        s = usage.summarize(usage.read(path), self.PRICES)
+        self.assertEqual((s["calls"], s["prompt_tokens"], s["estimated_calls"]), (2, 110, 1))
+        m = usage.merge(s, usage.summarize([], self.PRICES))
+        self.assertEqual(m["calls"], 2)
+
+
+class TestAdapterUsage(unittest.TestCase):
+    def serve(self, body):
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(body).encode())
+        server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        return "http://127.0.0.1:%d/v1" % server.server_address[1]
+
+    def test_backend_reported_usage_is_used_as_is(self):
+        url = self.serve({"choices": [{"message": {"content": "hi"}}], "usage": {"prompt_tokens": 123, "completion_tokens": 7}})
+        text, u = ModelAdapter("a", {"endpoint": url, "model": "m"}).chat_ex([{"role": "user", "content": "hello"}])
+        self.assertEqual((text, u), ("hi", {"prompt_tokens": 123, "completion_tokens": 7, "estimated": False}))
+
+    def test_missing_usage_is_estimated_and_flagged(self):
+        url = self.serve({"choices": [{"message": {"content": "x" * 40}}]})
+        _, u = ModelAdapter("a", {"endpoint": url, "model": "m"}).chat_ex([{"role": "user", "content": "y" * 80}])
+        self.assertEqual(u, {"prompt_tokens": 20, "completion_tokens": 10, "estimated": True})
+
+    def test_command_provider_is_estimated_and_prices_come_from_config(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        script = os.path.join(tmp, "m.py")
+        write(script, "import sys; sys.stdin.read(); print('ok')\n")
+        a = ModelAdapter("c", {"provider": "command", "command": '"%s" "%s"' % (PY, script)})
+        self.assertTrue(a.chat_ex([{"role": "user", "content": "ping"}])[1]["estimated"])
+        reg = ModelRegistry({"models": {"p": {"price_input_per_million": 0.5, "price_output_per_million": "1.5"}, "q": {}, "r": {"price_input_per_million": "x", "price_output_per_million": 1}}})
+        self.assertEqual(reg.prices(), {"p": (0.5, 1.5), "q": None, "r": None})
 
 
 class TestModelAdapter(unittest.TestCase):
@@ -470,6 +1102,7 @@ class E2E(unittest.TestCase):
         self.stub.calls.clear()
         self.stub.fail_roles.clear()
         self.stub.security_mode, self.stub.approver_mode = "round1_changes", "approve"
+        self.stub.ui, self.stub.plan = False, None
         self.repo = make_sample_repo(self.tmp)
         write(os.path.join(self.repo, "notes.txt"), "my uncommitted notes\n")  # pre-existing user change
         self.f = make_factory(self.stub, self.tmp)
@@ -498,6 +1131,7 @@ class E2E(unittest.TestCase):
         self.assertEqual(validators.verdict_of(read(self.job_file(jid, "round-2", "review-security.md"))), "PASS")
         self.assertEqual(job["history"][0]["reviews"]["security"], "CHANGES")
         self.assertEqual(job["reviews"]["ux"], "not_required")
+        self.assertEqual(json.loads(read(self.job_file(jid, "round-1", "browser-check.json")))["overall"], "not_required")
         # merged into main, user's work preserved, builder rework present
         self.assertIn("multiply", read(os.path.join(self.repo, "calc.py")))
         self.assertIn("_check", read(os.path.join(self.repo, "calc.py")))
@@ -563,6 +1197,326 @@ class E2E(unittest.TestCase):
         self.assertEqual((job["stage"], job["status"]), ("merged", "completed"), job["reason"])
         after = {r: self.stub.calls.count(r) for r in before}
         self.assertEqual(before, after, "completed agents must not be re-run on resume")
+
+    # -- user-facing jobs: browser verification (fake runner; the real Node/Playwright runner has its own opt-in test)
+    def ui_setup(self, extra_journeys=()):
+        fake = os.path.join(self.tmp, "fake_runner.py")
+        write(fake, TestBrowserRun.FAKE)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        plan = good_plan()
+        plan["services"] = [{"name": "web", "base": True, "cwd": ".", "ready_url": "http://127.0.0.1:%d/" % port,
+                             "command": '"%s" -m http.server %d --bind 127.0.0.1' % (PY, port)}]
+        plan["journeys"] += list(extra_journeys)
+        self.stub.ui, self.stub.plan, self.stub.security_mode = True, plan, "none"
+        self.f.runtime["browser"] = {"node_command": PY, "runner": fake, "start_timeout_seconds": 30, "run_timeout_seconds": 60}
+
+    def test_user_facing_job_is_browser_checked_before_reviews_and_merges(self):
+        self.ui_setup()
+        job = self.f.run_feature(self.repo, "Add a multiply page", verify=VERIFY)
+        jid = job["id"]
+        self.assertEqual((job["stage"], job["status"]), ("merged", "completed"), job["reason"])
+        result = json.loads(read(self.job_file(jid, "round-1", "browser-check.json")))
+        self.assertEqual((result["overall"], job["browser_check"]), ("passed", "passed"))
+        self.assertTrue(os.path.exists(self.job_file(jid, "round-1", "browser-check.md")))
+        self.assertTrue(os.path.exists(self.job_file(jid, "browser-plan.json")))
+        for k in ("security", "qa", "code", "ux", "ui"):  # UX and UI reviewers ran because the spec is user-facing
+            self.assertTrue(os.path.exists(self.job_file(jid, "round-1", "review-%s.md" % k)), k)
+
+    def test_unavailable_browser_check_escalates_and_resume_retries_only_it(self):
+        self.ui_setup()
+        self.f.runtime["browser"]["node_command"] = "definitely-not-a-real-node-binary"
+        job = self.f.run_feature(self.repo, "Add a multiply page", verify=VERIFY)
+        jid = job["id"]
+        self.assertEqual((job["stage"], job["status"], job["browser_check"]), ("needs-human", "needs-human", "unavailable"), job["reason"])
+        self.assertIn("NOT treated as passed", job["reason"])
+        self.assertNotIn("approver", self.stub.calls)
+        self.assertFalse(os.path.exists(self.job_file(jid, "round-1", "review-security.md")))  # no tokens spent on reviews
+        self.assertNotIn("multiply", read(os.path.join(self.repo, "calc.py")))
+        builders = self.stub.calls.count("builder")
+        self.f.runtime["browser"]["node_command"] = PY  # the environment is fixed
+        job = self.f.resume(jid)[0]
+        self.assertEqual((job["stage"], job["status"]), ("merged", "completed"), job["reason"])
+        self.assertEqual(self.stub.calls.count("builder"), builders, "the builder must not be re-run")
+
+    def test_failed_browser_journey_is_sent_to_the_builder_and_blocks_at_the_limit(self):
+        self.ui_setup(extra_journeys=[{"id": "J-FAIL", "steps": [{"do": "goto", "path": "/"}]}])
+        job = self.f.run_feature(self.repo, "Add a multiply page", verify=VERIFY)
+        jid = job["id"]
+        self.assertEqual(job["status"], "needs-human", job["reason"])
+        self.assertIn("browser verification failed", job["reason"])
+        findings = read(self.job_file(jid, "round-1", "consolidated-findings.md"))
+        self.assertIn("Browser verification failures", findings)
+        self.assertIn("J-FAIL", findings)
+        self.assertNotIn("approver", self.stub.calls)
+        self.assertNotIn("multiply", read(os.path.join(self.repo, "calc.py")))
+
+    def test_user_facing_spec_without_a_browser_plan_is_rejected_for_the_test_agent(self):
+        self.ui_setup()
+        self.stub.plan = {"screens": [], "journeys": []}  # an unusable plan every time the Test Agent writes one
+        job = self.f.run_feature(self.repo, "Add a multiply page", verify=VERIFY)
+        self.assertEqual(job["status"], "needs-human")
+        self.assertIn("browser-plan.json", job["reason"])
+        self.assertNotIn("approver", self.stub.calls)
+
+    # -- delivery: approved jobs become a pull request (fake `gh`, real git push to a local bare remote)
+    FAKE_GH = (
+        "import json, os, sys\n"
+        "d = os.path.dirname(os.path.abspath(__file__))\n"
+        "a = sys.argv[1:]\n"
+        "open(os.path.join(d, 'gh-calls.jsonl'), 'a').write(json.dumps(a) + '\\n')\n"
+        "state = os.path.join(d, 'gh-pr.txt')\n"
+        "if a[:2] == ['pr', 'view']:\n"
+        "    if os.path.exists(state):\n"
+        "        print(open(state).read().strip()); sys.exit(0)\n"
+        "    sys.exit(1)\n"
+        "if a[:2] == ['pr', 'create']:\n"
+        "    if os.path.exists(os.path.join(d, 'gh-fail')):\n"
+        "        sys.stderr.write('not logged in to any GitHub host\\n'); sys.exit(4)\n"
+        "    body = a[a.index('--body-file') + 1]\n"
+        "    open(os.path.join(d, 'gh-body.md'), 'w').write(open(body, encoding='utf-8').read())\n"
+        "    url = 'https://github.com/acme/widgets/pull/7'\n"
+        "    open(state, 'w').write(url); print(url); sys.exit(0)\n"
+        "sys.exit(2)\n")
+
+    def pr_setup(self, remote=True, draft=False, gh=None):
+        self.gh_dir = os.path.join(self.tmp, "ghbin")
+        os.makedirs(self.gh_dir)
+        write(os.path.join(self.gh_dir, "gh.py"), self.FAKE_GH)
+        self.remote = os.path.join(self.tmp, "remote.git")
+        if remote:
+            subprocess.run(["git", "init", "--bare", "-q", self.remote], check=True)
+            subprocess.run(["git", "-C", self.repo, "remote", "add", "origin", self.remote], check=True)
+        self.f.runtime["delivery"] = {"mode": "pull_request", "remote": "origin", "draft": draft,
+                                      "gh_command": gh or [PY, os.path.join(self.gh_dir, "gh.py")], "timeout_seconds": 60}
+
+    def gh_calls(self):
+        path = os.path.join(self.gh_dir, "gh-calls.jsonl")
+        return [json.loads(l) for l in read(path).splitlines()] if os.path.exists(path) else []
+
+    def remote_branches(self):
+        out = subprocess.run(["git", "-C", self.remote, "branch", "--list"], capture_output=True, text=True).stdout
+        return {l.strip().lstrip("* ") for l in out.splitlines() if l.strip()}
+
+    def test_approved_job_pushes_only_its_branch_and_opens_a_pull_request(self):
+        self.pr_setup()
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        jid = job["id"]
+        self.assertEqual((job["stage"], job["status"], job["decision"]), ("pr-opened", "completed", "APPROVE"), job["reason"])
+        self.assertEqual(job["pr_url"], "https://github.com/acme/widgets/pull/7")
+        self.assertEqual(self.remote_branches(), {"factory/" + jid})           # only the job branch left the machine
+        create = next(c for c in self.gh_calls() if c[:2] == ["pr", "create"])
+        self.assertEqual((create[create.index("--base") + 1], create[create.index("--head") + 1]), ("main", "factory/" + jid))
+        self.assertNotIn("--draft", create)
+        body = read(os.path.join(self.gh_dir, "gh-body.md"))
+        for text in ("Add a multiply function to calc", "AC-1", "Test execution: **passed**", "Approved by the automatic approver", jid):
+            self.assertIn(text, body)
+        # nothing was merged locally and the user's checkout is untouched
+        self.assertNotIn("multiply", read(os.path.join(self.repo, "calc.py")))
+        self.assertEqual(read(os.path.join(self.repo, "notes.txt")), "my uncommitted notes\n")
+        self.assertEqual(gitops.current_branch(self.repo), "main")
+        self.assertEqual(self.f.meta(jid)["pull_request"]["url"], job["pr_url"])
+        self.assertTrue(gitops.branch_exists(self.repo, "factory/" + jid))
+
+    def test_draft_setting_opens_a_draft_pull_request(self):
+        self.pr_setup(draft=True)
+        self.stub.security_mode = "none"
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        self.assertEqual(job["stage"], "pr-opened", job["reason"])
+        self.assertIn("--draft", next(c for c in self.gh_calls() if c[:2] == ["pr", "create"]))
+
+    def test_pull_request_failure_keeps_the_branch_and_approve_retries_without_duplicating(self):
+        self.pr_setup()
+        self.stub.security_mode = "none"
+        write(os.path.join(self.gh_dir, "gh-fail"), "x")
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        jid = job["id"]
+        self.assertEqual((job["stage"], job["status"], job["decision"]), ("needs-human", "needs-human", "APPROVE"))
+        self.assertIn("pushed but 'gh pr create' failed", job["reason"])
+        self.assertIn("factory approve", job["reason"])
+        self.assertFalse(job.get("pr_url"))
+        self.assertEqual(self.remote_branches(), {"factory/" + jid})
+        os.remove(os.path.join(self.gh_dir, "gh-fail"))
+        job = self.f.approve_job(jid)
+        self.assertEqual((job["stage"], job["status"]), ("pr-opened", "completed"), job["reason"])
+        self.assertIn("Approved by a human", read(os.path.join(self.gh_dir, "gh-body.md")))
+        self.assertEqual(sum(c[:2] == ["pr", "create"] for c in self.gh_calls()), 2)  # the failed attempt plus the one that worked
+        self.assertEqual(self.remote_branches(), {"factory/" + jid})  # the retry pushed nothing extra
+        self.assertEqual(job["pr_url"], "https://github.com/acme/widgets/pull/7")
+
+    def test_existing_pull_request_is_reused_not_recreated(self):
+        self.pr_setup()
+        self.stub.security_mode = "none"
+        write(os.path.join(self.gh_dir, "gh-pr.txt"), "https://github.com/acme/widgets/pull/3")
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        self.assertEqual((job["stage"], job["pr_url"]), ("pr-opened", "https://github.com/acme/widgets/pull/3"), job["reason"])
+        self.assertFalse(any(c[:2] == ["pr", "create"] for c in self.gh_calls()))
+
+    def test_escalated_job_approved_by_a_human_gets_a_pull_request(self):
+        self.pr_setup()
+        self.stub.security_mode, self.stub.approver_mode = "none", "escalate"
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        self.assertEqual((job["stage"], job["decision"]), ("needs-human", "ESCALATE"))
+        self.assertEqual(self.gh_calls(), [])                                   # nothing opened without approval
+        self.assertEqual(self.remote_branches(), set())
+        job = self.f.approve_job(job["id"])
+        self.assertEqual((job["stage"], job["status"]), ("pr-opened", "completed"), job["reason"])
+        self.assertIn("Approved by a human", read(os.path.join(self.gh_dir, "gh-body.md")))
+
+    def test_missing_remote_or_gh_escalates_before_anything_is_pushed(self):
+        self.pr_setup(remote=False)
+        self.stub.security_mode = "none"
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        self.assertEqual((job["stage"], job["decision"]), ("needs-human", "APPROVE"))
+        self.assertIn("no git remote named 'origin'", job["reason"])
+        self.assertTrue(gitops.branch_exists(self.repo, "factory/" + job["id"]))
+        self.assertEqual(self.gh_calls(), [])
+        subprocess.run(["git", "init", "--bare", "-q", self.remote], check=True)
+        subprocess.run(["git", "-C", self.repo, "remote", "add", "origin", self.remote], check=True)
+        self.f.runtime["delivery"]["gh_command"] = "definitely-not-a-real-gh"
+        job = self.f.approve_job(job["id"])
+        self.assertEqual(job["stage"], "needs-human")
+        self.assertIn("GitHub CLI", job["reason"])
+        self.assertEqual(self.remote_branches(), set())
+
+    def test_bad_delivery_mode_is_rejected_before_any_work(self):
+        self.f.runtime["delivery"] = {"mode": "ship_it"}
+        with self.assertRaises(FactoryError) as ctx:
+            self.f.create_job(self.repo, "Add a multiply function to calc", VERIFY)
+        self.assertIn("delivery.mode", str(ctx.exception))
+        self.assertEqual(self.stub.calls, [])
+
+    # -- status report, token/cost accounting
+    def test_factory_writes_its_own_status_report_with_numbers_from_the_run(self):
+        models = self.f.registry.cfg["models"]["m"]
+        models.update(price_input_per_million=1.0, price_output_per_million=2.0)
+        self.f.runtime["status"] = {"team": "agent-grid"}
+        self.stub.security_mode = "none"
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        self.assertEqual(job["stage"], "merged", job["reason"])
+        lines = read(os.path.join(self.f.fdir, "status.md")).splitlines()
+        self.assertRegex(lines[0], r"^# status · team agent-grid · \d\d:\d\d$")
+        self.assertEqual([l.split()[0] for l in lines[1:]], ["task:", "station:", "tests:", "commits:", "cost:", "stuck"])
+        rep = json.loads(read(os.path.join(self.f.fdir, "status.json")))
+        self.assertEqual((rep["task"]["index"], rep["task"]["total"], rep["station"]), (1, 1, "done"))
+        self.assertEqual(rep["tests"]["state"], "counts")                     # parsed from the unittest output itself
+        self.assertTrue(rep["tests"]["passing"] == rep["tests"]["total"] >= 1, rep["tests"])
+        self.assertIn("%d of %d passing" % (rep["tests"]["passing"], rep["tests"]["total"]), "\n".join(lines))
+        self.assertGreaterEqual(rep["commits"], 2)                            # Builder + Test Agent branches
+        self.assertGreater(rep["cost"]["usd"], 0)
+        self.assertEqual((rep["cost"]["calls"], rep["cost"]["estimated_calls"]), (job["usage"]["calls"], job["usage"]["calls"]))
+        self.assertIn("estimated from text length", rep["cost"]["text"])      # the stub reports no usage: never presented as measured
+        self.assertEqual(rep["stuck_on"], [])
+        self.assertTrue(lines[-1].endswith("nothing"))
+        by_role = {r["role"] for r in usage.read(self.job_file(job["id"], "usage.jsonl"))}
+        self.assertTrue({"builder", "test_agent", "spec_writer"} <= by_role, by_role)
+        # no price configured -> unpriced, never free
+        del models["price_input_per_million"], models["price_output_per_million"]
+        rep = status_report.build(self.f)
+        self.assertIsNone(rep["cost"]["usd"])
+        self.assertTrue(rep["cost"]["text"].startswith("unpriced ("), rep["cost"]["text"])
+
+    def test_status_report_says_what_is_stuck(self):
+        self.stub.security_mode = "always_changes"
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        self.assertEqual(job["status"], "needs-human")
+        rep = status_report.build(self.f)
+        self.assertEqual(rep["station"], "needs human")
+        self.assertIn(job["id"], rep["stuck_on"][0])
+        self.assertIn("limit", rep["stuck_on"][0])
+        self.assertNotIn("nothing", status_report.render_text(rep).splitlines()[-1])
+
+    def test_status_report_flags_stalled_and_orphaned_jobs(self):
+        jid = self.f.create_job(self.repo, "Add a multiply function to calc", VERIFY)
+        self.assertIn("no process is running it", status_report.build(self.f)["stuck_on"][0])
+        write(self.f.jf(jid, ".lock"), str(os.getpid()))                      # a live process holds the job
+        self.assertEqual(status_report.build(self.f)["stuck_on"], [])
+        late = status_report.build(self.f, now=time.time() + 3600)
+        self.assertIn("no progress for", late["stuck_on"][0])
+        self.assertEqual(late["task"]["title"], "Add a multiply function to calc")
+
+    def test_backlog_position_gives_task_x_of_y(self):
+        write(self.f.backlog_path, "# Backlog\n- [x] one (job 000-old)\n- [ ] Add a multiply function to calc\n- [ ] three\n")
+        self.stub.security_mode = "none"
+        self.f.run_next(self.repo, VERIFY)
+        rep = status_report.build(self.f)
+        self.assertEqual((rep["task"]["index"], rep["task"]["total"], rep["task"]["title"]), (2, 3, "Add a multiply function to calc"))
+        self.assertIn("- [x] Add a multiply function to calc", read(self.f.backlog_path))
+
+    # -- concurrent requests and the queue
+    def test_concurrent_job_creation_never_reuses_an_id(self):
+        ids, errors = [], []
+
+        def go(i):
+            try:
+                ids.append(self.f.create_job(self.repo, "Feature %d" % i, VERIFY))
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+        threads = [threading.Thread(target=go, args=(i,)) for i in range(6)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        self.assertEqual(errors, [])
+        self.assertEqual(len(set(ids)), 6)
+        self.assertEqual(len(self.f.board.read()["jobs"]), 6)
+
+    def kill_worker_of(self, qid):
+        gone = subprocess.Popen([PY, "-c", "pass"])
+        gone.wait()
+        path = os.path.join(self.f.fdir, "queue.json")
+        data = json.loads(read(path))
+        for e in data["requests"]:
+            if e["id"] == qid:
+                e["worker_pid"] = gone.pid
+        write(path, json.dumps(data))
+
+    def test_queue_limits_concurrency_and_recovers_from_a_dead_worker(self):
+        self.f.runtime["queue"] = {"max_concurrent": 1, "max_queued": 2}
+        e1, p1 = self.f.submit_request(self.repo, "First", VERIFY)
+        e2, p2 = self.f.submit_request(self.repo, "Second", VERIFY)
+        self.assertEqual((p1, p2), (1, 2))
+        with self.assertRaises(FactoryError) as ctx:
+            self.f.submit_request(self.repo, "Third", VERIFY)
+        self.assertIn("max_queued", str(ctx.exception))
+        self.assertEqual(self.f.queue.claim(1)["id"], e1["id"])
+        self.assertIsNone(self.f.queue.claim(1))                               # first is running: the second waits
+        self.assertFalse(self.f.has_capacity())
+        self.kill_worker_of(e1["id"])                                          # worker died before creating a job: back in line
+        self.assertEqual(self.f.queue.claim(1)["id"], e1["id"])
+        jid = self.f.create_job(self.repo, "First", VERIFY)
+        self.f.queue.attach_job(e1["id"], jid)
+        self.kill_worker_of(e1["id"])                                          # worker died after the job started
+        reqs, active = self.f.queue.snapshot()
+        self.assertEqual(([e["status"] for e in reqs], active), (["interrupted", "queued"], 0))
+        self.assertEqual(self.f.queue.claim(1)["id"], e2["id"])                # the line moves on; resume continues the first
+
+    def test_running_jobs_from_any_process_count_against_the_limit(self):
+        self.f.runtime["queue"] = {"max_concurrent": 1}
+        jid = self.f.create_job(self.repo, "Direct run", VERIFY)
+        write(self.f.jf(jid, ".lock"), str(os.getpid()))
+        self.assertFalse(self.f.has_capacity())
+        self.assertIsNone(self.f.queue.claim(1))
+        self.f.runtime["queue"] = {"max_concurrent": 2}
+        self.assertTrue(self.f.has_capacity())
+
+    def test_worker_runs_queued_requests_to_completion_in_order(self):
+        self.stub.security_mode = "none"
+        entry, position = self.f.submit_request(self.repo, "Add a multiply function to calc", VERIFY)
+        self.assertEqual(position, 1)
+        ran = self.f.work_queue(poll_seconds=0.05)
+        self.assertEqual([j["status"] for j in ran], ["completed"])
+        reqs, active = self.f.queue.snapshot()
+        self.assertEqual((reqs[0]["status"], reqs[0]["job"], active), ("done", ran[0]["id"], 0))
+        self.assertIn("multiply", read(os.path.join(self.repo, "calc.py")))
+        self.assertEqual(self.f.queue.counts()["queued"], 0)
+
+    def test_bad_request_is_refused_at_submit_time(self):
+        with self.assertRaises(FactoryError):
+            self.f.submit_request(self.tmp, "not a repo")
+        self.f.runtime["delivery"] = {"mode": "ship_it"}
+        with self.assertRaises(FactoryError):
+            self.f.submit_request(self.repo, "x")
+        self.assertEqual(self.f.queue.counts()["queued"], 0)
 
     def test_job_ids_are_sequential_and_never_overwritten(self):
         a = self.f.create_job(self.repo, "First feature", VERIFY)

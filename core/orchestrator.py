@@ -1,4 +1,4 @@
-"""Orchestrator: the only component that writes factory/board.json and the only one that merges.
+"""Orchestrator: the only component that writes factory/board.json and the only one that merges or opens pull requests.
 
 It is plain Python with no dependency on any AI vendor. Durable state is: board.json
 (for the dashboard), jobs/<id>/ markdown + json files, and git branches. Every step
@@ -13,12 +13,14 @@ import subprocess
 import threading
 import time
 
-from . import gitops, miniyaml
+from . import browser_check, delivery, gitops, miniyaml, status_report, testcounts, usage, validators
 from .agent_runner import run_agent
+from .filelock import FileLock, pid_alive
+from .jobqueue import JobQueue, QueueFull
 from .execution import Sandbox, append_evidence, cap, clean_env, is_test_path, run_command
 from .model_adapter import ConfigError, ModelRegistry
 from .repository_discovery import discover_facts
-from .validators import validate_file, verdict_of
+from .validators import testagent_semantic_errors, user_facing_of, validate_file, verdict_of
 
 ROLES = ["repository_discovery", "spec_writer", "builder", "test_agent", "security", "qa", "ux", "ui_design", "code", "approver"]
 REVIEW_ROLE = {"security": "security", "qa": "qa", "code": "code", "ux": "ux", "ui": "ui_design"}
@@ -29,7 +31,8 @@ UI_SUFFIX = (".tsx", ".jsx", ".vue", ".svelte", ".html", ".htm", ".css", ".scss"
 DEFAULTS = {"max_review_rounds": 2, "max_human_reworks": 2, "command_timeout_seconds": 600, "verify_timeout_seconds": 900,
             "max_observation_chars": 6000, "allow_dependency_install": False, "agent_attempts": 2,
             "max_steps": {"default": 40, "builder": 80, "test_agent": 60}, "verify_kinds": ["test", "typecheck", "lint", "build"],
-            "baseline_validation": True, "link_dependencies": True}
+            "baseline_validation": True, "link_dependencies": True,
+            "queue": {"max_concurrent": 1, "max_queued": 20}}
 
 
 class FactoryError(Exception):
@@ -90,8 +93,11 @@ class Board:
 
     def __init__(self, path):
         self.path, self.lock = path, threading.RLock()
+        self.flock = FileLock(path + ".lock")  # several factory processes may update the board
         if not os.path.exists(path):
-            _write_json(path, {"jobs": []})
+            with self.flock:
+                if not os.path.exists(path):
+                    _write_json(path, {"jobs": []})
 
     def read(self):
         with self.lock:
@@ -102,13 +108,13 @@ class Board:
         return next((j for j in self.read()["jobs"] if j["id"] == jid), None)
 
     def add(self, job):
-        with self.lock:
+        with self.lock, self.flock:
             data = self.read()
             data["jobs"].append(job)
             _write_json(self.path, data)
 
     def patch(self, jid, fn):
-        with self.lock:
+        with self.lock, self.flock:
             data = self.read()
             job = next((j for j in data["jobs"] if j["id"] == jid), None)
             if job is None:
@@ -118,15 +124,7 @@ class Board:
             _write_json(self.path, data)
 
 
-def _pid_alive(pid):
-    try:
-        if os.name == "nt":
-            out = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid, "/NH"], capture_output=True, text=True).stdout
-            return str(pid) in out
-        os.kill(pid, 0)
-        return True
-    except (OSError, ValueError):
-        return False
+_pid_alive = pid_alive
 
 
 class Factory:
@@ -145,6 +143,10 @@ class Factory:
         self.standards = self._cfg("standards.yaml")
         self.board = Board(os.path.join(self.fdir, "board.json"))
         self.backlog_path = os.path.join(self.fdir, "backlog.md")
+        self.queue = JobQueue(os.path.join(self.fdir, "queue.json"), self.board, self.job_running)
+        self._create_lock = FileLock(os.path.join(self.jobs_dir, ".create.lock"))   # job ids are handed out one at a time, across processes
+        self._backlog_lock = FileLock(self.backlog_path + ".lock")
+        self._hb = {"depth": 0, "stop": None, "thread": None, "guard": threading.Lock()}
 
     def _cfg(self, name):
         path = os.path.join(self.config_dir, name)
@@ -175,6 +177,11 @@ class Factory:
     def _set(self, jid, **kw):
         self.board.patch(jid, lambda j: j.update(kw))
 
+    def job_running(self, jid):
+        """True while a live process holds this job (its .lock file names a running pid)."""
+        pid = _read_text(self.jf(jid, ".lock")).strip()
+        return pid.isdigit() and pid_alive(int(pid))
+
     def _agent_status(self, jid, role, status):
         self.board.patch(jid, lambda j: j["agents"].__setitem__(role, status))
 
@@ -203,20 +210,25 @@ class Factory:
         if branch.startswith("factory/"):
             raise FactoryError("target repository is on factory branch '%s'; check out the base branch" % branch)
         self.registry.check(ROLES)  # fail fast on missing model configuration
-        jid = self._next_id(feature)
-        os.makedirs(self.jdir(jid))
-        meta = {"id": jid, "repository_path": repo, "feature": feature, "base_branch": branch,
-                "base_commit": gitops.head(repo), "verify": verify or None, "round_limit": int(self.runtime["max_review_rounds"]),
-                "human_reworks": 0, "human_approved": None, "created_at": now(),
-                "uncommitted_changes_at_start": gitops.dirty_files(repo)}
-        self.save_meta(jid, meta)
-        self.board.add({
-            "id": jid, "repository": os.path.basename(repo), "feature": feature, "branch": "factory/" + jid,
-            "base_branch": branch, "stage": "queued", "status": "in_progress", "round": 0,
-            "round_limit": meta["round_limit"], "agents": {r: "pending" for r in ROLES},
-            "reviews": {k: "pending" for k in REVIEW_KEYS}, "history": [], "test_execution": "pending",
-            "models": {r: self.registry.describe(r) for r in ROLES}, "decision": "pending", "reason": "",
-            "warnings": [], "created_at": meta["created_at"], "updated_at": meta["created_at"]})
+        try:
+            delivery.settings(self.runtime)  # fail fast on a bad delivery.mode, not after the whole job has run
+        except delivery.DeliveryError as e:
+            raise FactoryError(str(e))
+        with self._create_lock:  # another process may be creating a job at the same moment: ids must stay unique
+            jid = self._next_id(feature)
+            os.makedirs(self.jdir(jid))
+            meta = {"id": jid, "repository_path": repo, "feature": feature, "base_branch": branch,
+                    "base_commit": gitops.head(repo), "verify": verify or None, "round_limit": int(self.runtime["max_review_rounds"]),
+                    "human_reworks": 0, "human_approved": None, "created_at": now(),
+                    "uncommitted_changes_at_start": gitops.dirty_files(repo)}
+            self.save_meta(jid, meta)
+            self.board.add({
+                "id": jid, "repository": os.path.basename(repo), "feature": feature, "branch": "factory/" + jid,
+                "base_branch": branch, "stage": "queued", "status": "in_progress", "round": 0,
+                "round_limit": meta["round_limit"], "agents": {r: "pending" for r in ROLES},
+                "reviews": {k: "pending" for k in REVIEW_KEYS}, "history": [], "test_execution": "pending", "browser_check": "pending",
+                "models": {r: self.registry.describe(r) for r in ROLES}, "decision": "pending", "reason": "",
+                "usage": usage.summarize([], {}), "warnings": [], "created_at": meta["created_at"], "updated_at": meta["created_at"]})
         if backlog_item:
             self._backlog_tag(backlog_item, jid)
         self.log("created job %s on branch factory/%s (base %s)" % (jid, jid, branch))
@@ -231,15 +243,17 @@ class Factory:
         return None
 
     def _backlog_tag(self, item, jid):
-        text = _read_text(self.backlog_path)
-        _write_text(self.backlog_path, text.replace("- [ ] %s" % item, "- [ ] %s <!-- job:%s -->" % (item, jid), 1))
+        with self._backlog_lock:
+            text = _read_text(self.backlog_path)
+            _write_text(self.backlog_path, text.replace("- [ ] %s" % item, "- [ ] %s <!-- job:%s -->" % (item, jid), 1))
 
     def _backlog_done(self, jid):
-        lines = _read_text(self.backlog_path).splitlines()
-        for i, line in enumerate(lines):
-            if "<!-- job:%s -->" % jid in line:
-                lines[i] = line.replace("- [ ]", "- [x]", 1).replace("<!-- job:%s -->" % jid, "(job %s)" % jid)
-        _write_text(self.backlog_path, "\n".join(lines) + "\n")
+        with self._backlog_lock:
+            lines = _read_text(self.backlog_path).splitlines()
+            for i, line in enumerate(lines):
+                if "<!-- job:%s -->" % jid in line:
+                    lines[i] = line.replace("- [ ]", "- [x]", 1).replace("<!-- job:%s -->" % jid, "(job %s)" % jid)
+            _write_text(self.backlog_path, "\n".join(lines) + "\n")
 
     # -- worktrees ----------------------------------------------------------------
     def _ensure_ws(self, jid, name):
@@ -286,8 +300,14 @@ class Factory:
         for attempt in range(1, int(self.runtime["agent_attempts"]) + 1):
             t = task if not error else task + "\n\nA previous attempt failed: %s\nFiles may already be partly written; check and continue." % error
             self.log("%s: %s attempt %d" % (jid, label or role, attempt))
-            res = run_agent(role, adapter, sandbox, self._system_prompt(role), t, outputs, max_steps, post_check,
-                            log_path=self.jf(jid, "logs", "%s.log" % (label or role)))
+            def on_usage(u, _label=label or role):
+                usage.record(self.jf(jid, "usage.jsonl"), ts=now(), role=role, label=_label, alias=adapter.alias,
+                             prompt_tokens=u["prompt_tokens"], completion_tokens=u["completion_tokens"], estimated=u["estimated"])
+            try:
+                res = run_agent(role, adapter, sandbox, self._system_prompt(role), t, outputs, max_steps, post_check,
+                                log_path=self.jf(jid, "logs", "%s.log" % (label or role)), on_usage=on_usage)
+            finally:
+                self._set(jid, usage=usage.summarize(usage.read(self.jf(jid, "usage.jsonl")), self.registry.prices()))
             if res.ok:
                 self._agent_status(jid, role, "completed")
                 return res
@@ -398,9 +418,19 @@ class Factory:
         return (not validate_file(self.jf(jid, "build.md"), "build")
                 and gitops.commits_ahead(self._ensure_ws(jid, "build"), meta["base_commit"]) > 0)
 
+    def _testagent_errors(self, jid, user_facing):
+        """Checks beyond the report's headings: every AC mapped to a test, the scenario checklist, and (for a
+        user-facing feature) a valid browser plan that covers the spec's screens and journeys."""
+        spec = _read_text(self.jf(jid, "spec.md"))
+        errs = testagent_semantic_errors(_read_text(self.jf(jid, "test-agent.md")), spec)
+        if user_facing:
+            errs += browser_check.plan_file_errors(self.jf(jid, "browser-plan.json"), spec)
+        return errs
+
     def _tests_done(self, jid):
         meta = self.meta(jid)
         return (not validate_file(self.jf(jid, "test-agent.md"), "testagent")
+                and not self._testagent_errors(jid, user_facing_of(_read_text(self.jf(jid, "spec.md"))))
                 and gitops.commits_ahead(self._ensure_ws(jid, "tests"), meta["base_commit"]) > 0)
 
     def _do_implement(self, jid):
@@ -431,14 +461,18 @@ class Factory:
                     errs.append("no test files committed yet")
                 errs += ["'%s' is not a test file" % p for s, p in changed if not is_test_path(p)]
                 errs += ["existing test '%s' was %s" % (p, s) for s, p in changed if s != "A"]
+                errs += self._testagent_errors(jid, user_facing_of(_read_text(self.jf(jid, "spec.md"))))
                 return errs
             try:
                 self._run_agent(jid, "test_agent", self._header(jid, (
                     "Task (WRITE mode): create independent, executable tests from @job/spec.md, following the repository's test layout, "
                     "commit them, and write @job/test-agent.md (under 'Execution results' write 'not yet executed against the "
                     "implementation'). The implementation does not exist yet in your workspace; derive expectations from the spec only. "
+                    "Map every AC id to a named test under '## Coverage' and fill '## Scenario coverage' (one line per scenario class). "
+                    "If the spec says 'User-facing: yes', also write @job/browser-plan.json as described in your instructions. "
                     "Read @job/repository-profile.md and @job/standards.md first.")),
-                    tests, ["test-agent.md"], [("test-agent.md", "testagent")], ws_write="tests", protected=base_tests, post_check=check)
+                    tests, ["test-agent.md", "browser-plan.json"], [("test-agent.md", "testagent")], ws_write="tests",
+                    protected=base_tests, post_check=check)
             except Exception as e:
                 errors["test_agent"] = e
 
@@ -481,8 +515,10 @@ class Factory:
     def _round_complete(self, jid, n):
         rd = self.jf(jid, "round-%d" % n)
         req = _read_json(os.path.join(rd, "required.json"))
+        browser = _read_json(os.path.join(rd, "browser-check.json"), {})
         return bool(req) and all(not validate_file(os.path.join(rd, "review-%s.md" % k), "review") for k in req["required"]) \
-            and os.path.exists(os.path.join(rd, "test-execution.json")) and os.path.exists(os.path.join(rd, "test-agent-run.json"))
+            and os.path.exists(os.path.join(rd, "test-execution.json")) and os.path.exists(os.path.join(rd, "test-agent-run.json")) \
+            and bool(browser) and browser.get("overall") != "unavailable"  # 'unavailable' is re-tried on resume
 
     def _test_agent_execute(self, jid, n):
         marker = self.jf(jid, "round-%d" % n, "test-agent-run.json")
@@ -492,12 +528,15 @@ class Factory:
         before = self._evidence_count(jid, "test_agent")
         head_before = gitops.head(build)
 
+        user_facing = bool((_read_json(self.jf(jid, "round-%d" % n, "required.json"), {}) or {}).get("user_facing"))
+
         def check():
             errs = self._git_clean_check(build)
             if self._evidence_count(jid, "test_agent") <= before:
                 errs.append("no command was actually run: execute your tests with the run action and report real exit codes")
             changed = gitops.changed_files(build, head_before) if gitops.head(build) != head_before else []
             errs += ["you may only change test files; you changed '%s'" % p for _, p in changed if not is_test_path(p)]
+            errs += self._testagent_errors(jid, user_facing)
             return errs
         self._set(jid, stage="test_execution")
         self._run_agent(jid, "test_agent", self._header(jid, (
@@ -505,10 +544,39 @@ class Factory:
             "(and the repository's relevant suites) with the run action, record the real commands, exit codes and results under "
             "'Execution results' in @job/test-agent.md, and list gaps. If a test of yours is wrong, fix it (never weaken, skip or "
             "delete tests to make them pass; if the implementation is wrong, report it as a finding for the Builder instead). "
-            "If @job/round-%d/consolidated-findings.md or earlier round files exist, read them and address findings about tests.") % (n, n - 1)),
-            build, ["test-agent.md"], [("test-agent.md", "testagent")], ws_write="tests",
+            "Keep '## Coverage' (every AC id mapped to a named test) and '## Scenario coverage' complete. %s"
+            "If @job/round-%d/consolidated-findings.md or earlier round files exist, read them and address findings about tests "
+            "and about the browser plan (e.g. a wrong selector in a journey).") % (
+            n, "This change is user-facing: @job/browser-plan.json is required (create or correct it; the Orchestrator runs it "
+                "after your report and writes @job/round-%d/browser-check.md). " % n if user_facing else "", n - 1)),
+            build, ["test-agent.md", "browser-plan.json"], [("test-agent.md", "testagent")], ws_write="tests",
             protected=self._base_test_files(jid), post_check=check, label="test_agent-r%d" % n)
         _write_json(marker, {"completed_at": now(), "head": gitops.head(build)})
+
+    def _browser_check(self, jid, n):
+        """Run the browser plan against the app started from the merged branch (user-facing changes only)."""
+        rd = self.jf(jid, "round-%d" % n)
+        path = os.path.join(rd, "browser-check.json")
+        existing = _read_json(path)
+        if existing and existing.get("overall") != "unavailable":
+            return existing
+        required = _read_json(os.path.join(rd, "required.json"), {}) or {}
+        cfg = browser_check.settings(self.runtime)
+        if not required.get("user_facing"):
+            result = {"overall": "not_required", "reason": "no user-facing change", "findings": []}
+        elif not cfg.get("enabled"):
+            result = {"overall": "unavailable", "findings": [],
+                      "reason": "browser verification is switched off in runtime.yaml (browser.enabled: false)"}
+        else:
+            self._set(jid, stage="browser_check", browser_check="running")
+            result = browser_check.run(self.jf(jid, "browser-plan.json"), _read_text(self.jf(jid, "spec.md")),
+                                       self._ensure_ws(jid, "build"), os.path.join(rd, "browser"),
+                                       _read_json(self.jf(jid, "facts.json"), {}) or {}, cfg, log=lambda m: self.log("%s: %s" % (jid, m)))
+        result["finished_at"] = now()
+        _write_json(path, result)
+        _write_text(os.path.join(rd, "browser-check.md"), browser_check.render_markdown(result, n))
+        self._set(jid, browser_check=result["overall"])
+        return result
 
     def _test_execution(self, jid, n, label=None):
         name = label or "round-%d" % n
@@ -534,7 +602,7 @@ class Factory:
                 status = "failed"
             rows.append({"kind": c["kind"], "command": c["command"], "cwd": c["cwd"], "source": c.get("source"),
                          "exit_code": r["exit_code"], "baseline_exit_code": base_exit, "status": status,
-                         "duration": r["duration"], "output_tail": r["output"][-2000:]})
+                         "duration": r["duration"], "counts": testcounts.parse(r["output"]), "output_tail": r["output"][-2000:]})
         integrity = self._integrity_violations(jid)
         failing = [r for r in rows if r["status"] in ("failed", "timeout")]
         overall = "no_commands" if not rows else ("failed" if failing or integrity else "passed")
@@ -550,8 +618,10 @@ class Factory:
         return self._header(jid, (
             "Task: review round %d as the %s reviewer; write @job/round-%d/review-%s.md (first line 'VERDICT: PASS' or "
             "'VERDICT: CHANGES').\nRead @job/repository-profile.md, @job/standards.md, @job/spec.md, @job/build.md, @job/test-agent.md and "
-            "@job/round-%d/test-execution.json. See the change with `git diff %s...HEAD` (HEAD is the feature branch with tests merged). "
-            "Do not modify application code.\n%s") % (n, key, n, key, n, base[:10], prior))
+            "@job/round-%d/test-execution.json. For a user-facing change also read @job/round-%d/browser-check.md (real-browser results: "
+            "phone and desktop screenshots in @job/round-%d/browser/, overflow, console, network, accessibility, keyboard, journeys). "
+            "See the change with `git diff %s...HEAD` (HEAD is the feature branch with tests merged). "
+            "Do not modify application code.\n%s") % (n, key, n, key, n, n, n, base[:10], prior))
 
     def _review_round(self, jid, n):
         rd = self.jf(jid, "round-%d" % n)
@@ -595,11 +665,13 @@ class Factory:
         rd = self.jf(jid, "round-%d" % n)
         required = _read_json(os.path.join(rd, "required.json"))["required"]
         verdicts = {k: verdict_of(_read_text(os.path.join(rd, "review-%s.md" % k))) for k in required}
-        te = _read_json(os.path.join(rd, "test-execution.json"), {})
+        te = dict(_read_json(os.path.join(rd, "test-execution.json"), {}) or {})
+        te["browser"] = _read_json(os.path.join(rd, "browser-check.json"), {"overall": "not_required"}) or {"overall": "not_required"}
         return verdicts, te
 
     def _round_ok(self, verdicts, te):
-        return all(v == "PASS" for v in verdicts.values()) and te.get("overall") in ("passed", "no_commands")
+        return (all(v == "PASS" for v in verdicts.values()) and te.get("overall") in ("passed", "no_commands")
+                and (te.get("browser") or {}).get("overall") in ("passed", "not_required"))
 
     def _consolidate(self, jid, n, verdicts, te):
         rd = self.jf(jid, "round-%d" % n)
@@ -616,6 +688,10 @@ class Factory:
         if te.get("integrity_violations"):
             parts.append("## Test integrity violations\nExisting tests must never be modified or deleted:\n" +
                          "\n".join("- " + v for v in te["integrity_violations"]) + "\n")
+        browser = browser_check.consolidated_lines(te.get("browser") or {})
+        if browser:
+            parts.append("## Browser verification failures (source: @job/round-%d/browser-check.md, screenshots in round-%d/browser/)\n" % (n, n))
+            parts += browser
         _write_text(os.path.join(rd, "consolidated-findings.md"), "\n".join(parts))
 
     def _rework(self, jid, n):
@@ -667,17 +743,31 @@ class Factory:
             raise Escalate("Approver said APPROVE but the final round has unresolved CHANGES or failing validation")
         if te.get("integrity_violations"):
             raise Escalate("existing tests were modified or deleted: " + "; ".join(te["integrity_violations"]))
-        self._merge(jid)
+        self._deliver(jid)
 
-    def _merge(self, jid, human=False):
+    def _deliver(self, jid, human=False):
+        """Hand an approved job over: open a pull request, or merge locally (runtime.yaml delivery.mode)."""
+        try:
+            cfg = delivery.settings(self.runtime)
+        except delivery.DeliveryError as e:
+            raise FactoryError(str(e))
+        if cfg["mode"] == "pull_request":
+            self._open_pr(jid, cfg, human)
+        else:
+            self._merge(jid, human)
+
+    def _check_approved(self, jid, human, action):
         meta = self.meta(jid)
         if not human and self._decision(jid) != "APPROVE":
-            raise FactoryError("refusing to merge without an APPROVE decision")
+            raise FactoryError("refusing to %s without an APPROVE decision" % action)
         if human and not meta.get("human_approved"):
-            raise FactoryError("refusing to merge without recorded human approval")
-        repo, base, branch = meta["repository_path"], meta["base_branch"], "factory/" + jid
+            raise FactoryError("refusing to %s without recorded human approval" % action)
+        return meta
+
+    def _sync_base(self, jid, meta):
+        """If the base branch moved since the job started, merge it into the feature branch and re-validate."""
+        repo, base = meta["repository_path"], meta["base_branch"]
         build = self._ensure_ws(jid, "build")
-        self._set(jid, stage="merging")
         if gitops.head(repo, base) != meta.get("synced_base_commit", meta["base_commit"]):
             ok, msg = gitops.merge(build, base, "factory: sync with %s" % base)
             if not ok:
@@ -687,6 +777,17 @@ class Factory:
                 raise Escalate("validation fails after syncing with the updated '%s' (see sync-*-test-execution.json)" % base)
             meta["synced_base_commit"] = gitops.head(repo, base)
             self.save_meta(jid, meta)
+
+    def _release_workspaces(self, jid, repo):
+        for name in ("tests", "base", "build"):
+            if os.path.isdir(self.ws(jid, name)):
+                gitops.remove_worktree(repo, self.ws(jid, name))
+
+    def _merge(self, jid, human=False):
+        meta = self._check_approved(jid, human, "merge")
+        repo, base, branch = meta["repository_path"], meta["base_branch"], "factory/" + jid
+        self._set(jid, stage="merging")
+        self._sync_base(jid, meta)
         if gitops.current_branch(repo) != base or gitops.dirty_files(repo, untracked=False):
             raise Escalate("ready to merge, but the target checkout is not on '%s' with a clean tree; fix that, then run: factory approve %s" % (base, jid))
         ok, msg = gitops.merge(repo, branch, "factory: %s (%s)" % (meta["feature"][:60], jid), no_ff=True)
@@ -694,10 +795,40 @@ class Factory:
             raise Escalate("merge into '%s' failed and was aborted: %s" % (base, msg))
         self._set(jid, stage="merged", status="completed", reason="")
         self._backlog_done(jid)
-        for name in ("tests", "base", "build"):
-            if os.path.isdir(self.ws(jid, name)):
-                gitops.remove_worktree(repo, self.ws(jid, name))
+        self._release_workspaces(jid, repo)
         self.log("%s: merged into %s" % (jid, base))
+
+    def _pr_description(self, jid, meta):
+        rounds = sorted(int(m.group(1)) for d in os.listdir(self.jdir(jid)) for m in [re.match(r"^round-(\d+)$", d)] if m)
+        last = rounds[-1] if rounds else 0
+        history = self._history(jid, last + 1) if last else []
+        verdicts, te = self._round_result(jid, last) if last else ({}, {})
+        acs = [ln.strip().lstrip("-* ").strip() for ln in validators.section(_read_text(self.jf(jid, "spec.md")), "Acceptance criteria").splitlines()
+               if re.match(r"^\s*[-*]?\s*\**AC-\d+", ln)]
+        return delivery.pr_body(meta, [a[:240] for a in acs[:20]], _first_reason(self.jf(jid, "decision.md")), history,
+                                te.get("overall", "n/a"), (te.get("browser") or {}).get("overall", "n/a"), meta.get("human_approved"))
+
+    def _open_pr(self, jid, cfg, human=False):
+        meta = self._check_approved(jid, human, "open a pull request")
+        repo, base, branch = meta["repository_path"], meta["base_branch"], "factory/" + jid
+        self._set(jid, stage="opening-pr")
+        problem = delivery.preflight(repo, cfg)
+        if problem:
+            raise Escalate("approved and ready, but a pull request cannot be opened: %s. Branch %s is complete and unpushed; fix that, then run: "
+                           "factory approve %s (or push the branch and open the pull request yourself)" % (problem, branch, jid))
+        self._sync_base(jid, meta)
+        body_file = self.jf(jid, "pr-body.md")
+        _write_text(body_file, self._pr_description(jid, meta))
+        try:
+            url = delivery.open_pull_request(cfg, repo, base, branch, delivery.pr_title(meta["feature"]), body_file)
+        except delivery.DeliveryError as e:
+            raise Escalate("%s. Branch %s is intact; fix that, then run: factory approve %s" % (e, branch, jid))
+        meta["pull_request"] = {"url": url, "opened_at": now(), "remote": cfg["remote"], "base": base, "draft": cfg["draft"]}
+        self.save_meta(jid, meta)
+        self._set(jid, stage="pr-opened", status="completed", reason="", pr_url=url)
+        self._backlog_done(jid)
+        self._release_workspaces(jid, repo)
+        self.log("%s: pull request opened: %s" % (jid, url))
 
     # -- driving a job -------------------------------------------------------------------------------------------
     def _lock(self, jid):
@@ -711,8 +842,47 @@ class Factory:
         _write_text(path, str(os.getpid()))
         return path
 
+    # -- periodic status report (factory/status.json + status.md; see core/status_report.py) ------------------------
+    def report_now(self):
+        """Write the status report once. Never raises: reporting must not be able to break a job."""
+        try:
+            return status_report.write(self)
+        except Exception as e:  # noqa: BLE001
+            self.log("status report failed: %s" % e)
+            return None
+
+    def _heartbeat_start(self):
+        cfg = status_report.settings(self.runtime)
+        if not cfg["enabled"]:
+            return
+        with self._hb["guard"]:
+            self._hb["depth"] += 1
+            if self._hb["depth"] > 1:
+                return
+            stop = self._hb["stop"] = threading.Event()
+
+            def beat():
+                self.report_now()
+                while not stop.wait(cfg["interval_seconds"]):
+                    self.report_now()
+            self._hb["thread"] = threading.Thread(target=beat, name="status-report", daemon=True)
+            self._hb["thread"].start()
+
+    def _heartbeat_stop(self):
+        with self._hb["guard"]:
+            if self._hb["depth"] == 0:
+                return
+            self._hb["depth"] -= 1
+            if self._hb["depth"] > 0:
+                return
+            self._hb["stop"].set()
+            thread = self._hb["thread"]
+        thread.join(timeout=15)
+        self.report_now()  # the last word: final state of this run
+
     def run_job(self, jid):
         lock = self._lock(jid)
+        self._heartbeat_start()
         try:
             self._set(jid, status="in_progress", reason="")
             self._pipeline(jid)
@@ -728,6 +898,7 @@ class Factory:
                 os.remove(lock)
             except OSError:
                 pass
+            self._heartbeat_stop()
         return self.board.get(jid)
 
     def _needs_human(self, jid, reason):
@@ -747,6 +918,11 @@ class Factory:
                 self._required_reviews(jid, n)
                 self._test_agent_execute(jid, n)
                 self._test_execution(jid, n)
+                browser = self._browser_check(jid, n)
+                if browser.get("overall") == "unavailable":
+                    raise Escalate("round %d: browser verification of the user-facing change could not run, so it is NOT treated as passed "
+                                   "(%s). Fix the environment then run: factory resume %s, or verify by hand and run: factory approve %s"
+                                   % (n, browser.get("reason", "no reason given"), jid, jid))
                 self._review_round(jid, n)
             verdicts, te = self._round_result(jid, n)
             self._set(jid, reviews={**{k: "not_required" for k in REVIEW_KEYS}, **verdicts}, test_execution=te.get("overall", "pending"))
@@ -756,8 +932,12 @@ class Factory:
             if ok and not human_note:
                 break
             if not ok and n >= limit:
-                raise Escalate("round %d still has unresolved findings (%s); %d-round limit reached" % (
-                    n, ", ".join(k for k, v in verdicts.items() if v != "PASS") or "test execution " + te.get("overall", "?"), limit))
+                why = [k for k, v in verdicts.items() if v != "PASS"]
+                if te.get("overall") not in ("passed", "no_commands"):
+                    why.append("test execution %s" % te.get("overall", "?"))
+                if (te.get("browser") or {}).get("overall") not in ("passed", "not_required"):
+                    why.append("browser verification %s" % (te.get("browser") or {}).get("overall", "?"))
+                raise Escalate("round %d still has unresolved findings (%s); %d-round limit reached" % (n, ", ".join(why), limit))
             self._rework(jid, n)
             n += 1
         self._approval(jid, n)
@@ -778,10 +958,69 @@ class Factory:
         return self.run_job(jid)
 
     def run_next(self, repo, verify=None):
-        item = self.backlog_next()
-        if not item:
-            raise FactoryError("backlog has no unchecked item")
-        return self.run_feature(repo, item, verify, backlog_item=item)
+        with self._backlog_lock:  # two processes must not both take the same backlog item
+            item = self.backlog_next()
+            if not item:
+                raise FactoryError("backlog has no unchecked item")
+            jid = self.create_job(repo, item, verify, backlog_item=item)
+        return self.run_job(jid)
+
+    # -- request queue (core/jobqueue.py): new requests while the factory is busy -------------------------------------
+    def queue_limits(self):
+        q = {"max_concurrent": 1, "max_queued": 20}
+        q.update(self.runtime.get("queue") or {})
+        return max(1, int(q["max_concurrent"])), max(1, int(q["max_queued"]))
+
+    def has_capacity(self):
+        """True if another job may start now without exceeding queue.max_concurrent."""
+        return self.queue.active_count() < self.queue_limits()[0]
+
+    def submit_request(self, repo, feature, verify=None):
+        """Queue a request for a worker. Validated now (repository, models, delivery mode), so a bad request fails here, not later."""
+        if not gitops.is_repo(repo):
+            raise FactoryError("'%s' is not a git repository" % repo)
+        self.registry.check(ROLES)
+        try:
+            delivery.settings(self.runtime)
+            return self.queue.submit(gitops.toplevel(repo), feature, verify, self.queue_limits()[1])
+        except delivery.DeliveryError as e:
+            raise FactoryError(str(e))
+        except QueueFull as e:
+            raise FactoryError(str(e))
+
+    def run_claimed(self, entry):
+        """Run one request taken from the queue to its end (done, needs-human or failed)."""
+        qid = entry["id"]
+        try:
+            jid = self.create_job(entry["repo"], entry["feature"], entry.get("verify"))
+        except (FactoryError, ConfigError, gitops.GitError, OSError) as e:
+            self.queue.finish(qid, "failed", str(e))
+            self.log("request %s failed before a job was created: %s" % (qid, e))
+            return None
+        self.queue.attach_job(qid, jid)
+        try:
+            job = self.run_job(jid)
+        except Exception as e:  # noqa: BLE001  (run_job handles the expected failures itself)
+            self.queue.finish(qid, "failed", "unexpected error: %s" % e)
+            raise
+        self.queue.finish(qid, {"completed": "done", "needs-human": "needs-human"}.get(job["status"], "failed"), job.get("reason") or "")
+        return job
+
+    def work_queue(self, watch=False, poll_seconds=5.0, on_job=None):
+        """Worker loop: run queued requests in order while capacity allows. Returns when the queue is empty (never, if `watch`)."""
+        ran = []
+        while True:
+            entry = self.queue.claim(self.queue_limits()[0])
+            if entry:
+                job = self.run_claimed(entry)
+                if job:
+                    ran.append(job)
+                    if on_job:
+                        on_job(job)
+                continue
+            if not watch and self.queue.waiting() == 0:
+                return ran
+            time.sleep(poll_seconds)  # at the concurrency limit (another worker is busy) or watching for new requests
 
     def recover(self):
         """Reconcile board with reality after a crash/restart. Returns ids of interrupted jobs."""
@@ -816,9 +1055,10 @@ class Factory:
         meta["human_approved"] = {"at": now(), "by": os.environ.get("USERNAME") or os.environ.get("USER") or "unknown"}
         self.save_meta(jid, meta)
         lock = self._lock(jid)
+        self._heartbeat_start()
         try:
             self._set(jid, status="in_progress", decision="APPROVE")
-            self._merge(jid, human=True)
+            self._deliver(jid, human=True)
         except (Escalate, FactoryError, gitops.GitError) as e:
             self._needs_human(jid, str(e))
         finally:
@@ -826,6 +1066,7 @@ class Factory:
                 os.remove(lock)
             except OSError:
                 pass
+            self._heartbeat_stop()
         return self.board.get(jid)
 
     def rework_job(self, jid, note):

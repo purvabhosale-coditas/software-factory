@@ -1,6 +1,6 @@
 # AI Software Factory
 
-A model-independent, repository-independent pipeline: inspect an unfamiliar git repository, write a spec, **build** the feature and **independently test** it in parallel, run reviews, rework (max 2 rounds), then approve and merge, or escalate to a human. Plain Python 3.9+, standard library only. It does not use any AI vendor's SDK, CLI or agent framework: models are reached through `config/models.yaml`.
+A model-independent, repository-independent pipeline: inspect an unfamiliar git repository, write a spec, **build** the feature and **independently test** it in parallel, run reviews, rework (max 2 rounds), then approve and open a pull request (or merge locally), or escalate to a human. Plain Python 3.9+, standard library only. It does not use any AI vendor's SDK, CLI or agent framework: models are reached through `config/models.yaml`.
 
 ```
  feature request
@@ -14,9 +14,11 @@ A model-independent, repository-independent pipeline: inspect an unfamiliar git 
                           │  tests merged into factory/<id>
                     TEST EXECUTION  (Test Agent runs its tests; Orchestrator runs the repo's commands; evidence logged)
                           │
+                    BROWSER CHECK   (user-facing only: app started, real Chromium, phone + desktop; unavailable = needs-human)
+                          │
           SECURITY ∥ QA ∥ CODE ∥ (UX ∥ UI DESIGN, only if user-facing)      WAIT FOR ALL
                           │ any CHANGES → consolidated findings → BUILDER REWORK → next round (max 2)
-                       APPROVER ──► APPROVE → merge --no-ff into the base branch
+                       APPROVER ──► APPROVE → push factory/<id> + open a pull request (or merge --no-ff)
                                 └─► ESCALATE / still CHANGES after round 2 → needs-human → `factory approve|rework`
 ```
 
@@ -29,8 +31,38 @@ A model-independent, repository-independent pipeline: inspect an unfamiliar git 
 | Repository Discovery | `core/repository_discovery.py` + agent | Deterministic facts (languages, manifests, commands with source and `declared`/`inferred`, tests, CI, docs, standards signals) then the agent writes the profile. |
 | Execution Environment | `core/execution.py` | Sandbox every agent goes through: path boundaries, per-role write permissions, protected test files, command policy, timeouts, output caps, secret redaction, evidence log. |
 | Agent System | `core/agent_runner.py`, `agents/*.md` | A text-action protocol (JSON action per turn) that works with models that have no native tool calling. Output files are validated before an agent may finish. |
+| Browser check | `core/browser_check.py`, `core/browser/runner.cjs` | For user-facing jobs: starts the app, runs the Test Agent's `browser-plan.json` in Chromium, and judges the measurements with fixed rules (no model involved). |
 
 Agent instructions never name a model. Model names, endpoints and keys live only in `config/models.yaml` and `FACTORY_*` environment variables.
+
+## What every test set must cover
+
+The Test Agent's report (`test-agent.md`) is rejected by code, not by a reviewer's goodwill, unless:
+
+* `## Coverage` maps **every `AC-n` in the spec to a named test** (an id with no test name, or only a prefix match such as `AC-10` for `AC-1`, is rejected);
+* `## Scenario coverage` has one line for each of **positive, negative, boundary, invalid input, error handling, empty values, null values, duplicates, large inputs, unexpected values**: a named test, or `N/A:` plus a reason of at least three words.
+
+This proves the report is complete and names tests. It does not prove the tests are good: the QA reviewer is told to challenge weak tests and unjustified N/As, and a model can still name a test that asserts little.
+
+## Browser verification (user-facing features only)
+
+A job is user-facing when the spec says `User-facing: yes` or the diff touches UI files. The spec must then list `## Screens` (`S-1: /route ...`) and `## User journeys` (`J-1 ...`). The Test Agent writes `browser-plan.json` (screens, journeys as declarative steps, optional services to start); the plan is rejected unless it covers every `S-n` and `J-n`, and every changed screen names an existing screen to compare with.
+
+After the Test Agent's execute step the Orchestrator starts the app (the plan's `services`, else the repository's own dev/start script), runs `core/browser/runner.cjs`, stops the app, and writes `round-N/browser-check.json`, `browser-check.md` and screenshots in `round-N/browser/`:
+
+| Check | How |
+|---|---|
+| Phone 390x844 and desktop 1440x900 screenshot of every plan screen | Playwright, full page |
+| Layout | horizontal overflow (page wider than viewport) with the offending elements |
+| Desktop vs existing screens | computed-style fingerprint (fonts, heading, button, link, input) compared with the `compare_with` screen. This is a measurement, not a pixel diff, and results are LOW |
+| Real clicks | every journey step really clicked/typed/asserted, on both viewports; a failure screenshot is kept |
+| Accessibility | axe-core if the repository has it installed, otherwise built-in checks (missing alt/labels/names, `lang`, colour contrast from computed styles) |
+| Keyboard only | Tab through the page: unreachable controls, keyboard traps, missing focus indicator |
+| Automatic detection | horizontal overflow, console errors, uncaught page errors, failed or 4xx/5xx requests |
+
+Severities are fixed in code (`evaluate()`): any HIGH or MEDIUM fails the round and goes to the Builder (and to the Test Agent if the plan is wrong); LOW is a note. If the browser check **cannot run** (no Node, Playwright or Chromium, or the app will not start) the job goes to `needs-human`, never to a pass; `factory resume <id>` retries just that step. It is switched on by default; `browser.enabled: false` in `runtime.yaml` makes every user-facing job escalate, on purpose.
+
+Requirements on the target repository: Node on PATH, `playwright` installed in the repository (or `NODE_PATH`), `npx playwright install chromium` done. The factory installs nothing.
 
 ## Organisation standards (Potato login, Sunset UI)
 
@@ -61,10 +93,14 @@ python factory.py doctor                         # checks every agent's model is
 python factory.py /path/to/repo init             # inspect only: stack, commands, standards. No model calls
 python factory.py /path/to/repo run "Add rate limiting to login API"
 python factory.py /path/to/repo run "..." --verify "pytest -q"   # override discovered validation commands
+python factory.py /path/to/repo run "..." --now  # run even if the factory is already at its concurrency limit
+python factory.py /path/to/repo submit "..."     # add a request to the queue (never starts work itself)
+python factory.py worker [--watch]               # run queued requests, oldest first (start several workers if the limit allows)
 python factory.py next                           # first unchecked item of factory/backlog.md (repo = last job's, or --repo)
 python factory.py status
+python factory.py report                         # write + print the status report (factory/status.md and status.json)
 python factory.py resume [job-id]                # continue interrupted jobs from their last valid stage
-python factory.py approve <job-id>               # human approves a needs-human job → validated and merged
+python factory.py approve <job-id>               # human approves a needs-human job → validated, then the pull request is opened (or merged); also retries a failed PR step
 python factory.py rework <job-id> "note"         # human sends a needs-human job back to the Builder (+2 rounds, max 2 times)
 
 # 3. dashboard (read-only, polls board.json every 3 s)
@@ -73,9 +109,29 @@ cd factory && python -m http.server 8080         # open http://localhost:8080/da
 
 Tests: `python -m unittest discover -s tests -v`.
 
+## Status report, cost, and new requests mid-run
+
+**Status report.** While any job runs (and once more when it stops) the Orchestrator rewrites `factory/status.md` and `factory/status.json` every `status.interval_seconds` (default 120). It is written by the factory, never by an agent, in the same shape every time:
+
+```
+# status · team agent-grid · 14:45
+task:      3 of 7 · cleaning costs
+station:   test
+tests:     14 of 16 passing
+commits:   23 so far
+cost:      $0.84 so far
+stuck on:  nothing
+```
+
+Every value comes from the run itself: **tests** are parsed from the test runner's own output (unittest, pytest, jest, vitest, mocha, Maven; any other runner prints no counts, and the report then says "the test runner prints no counts" instead of guessing); **commits** are counted in git on each job's `factory/<id>` and `factory/<id>-tests` branches; **station** and **stuck on** come from the board and the job locks (a needs-human or failed job shows its reason; a running job with no update for `status.stall_minutes`, or with no live process, is flagged); **task x of y** is the job's position in `factory/backlog.md`, or its position among all jobs when it was not started from the backlog. The dashboard shows the report and turns red ("the factory has stopped reporting") when a running job's report goes stale.
+
+**Cost.** Each model call appends to `jobs/<id>/usage.jsonl`. Tokens are the backend's own `usage` numbers when it returns them; otherwise they are estimated from text length and the report says how many calls were estimated. Cost = tokens × the price you set per model alias in `config/models.yaml` (`price_input_per_million`, `price_output_per_million`). **No price set means "unpriced (N tokens)", never $0.** Calls that fail and are retried are not counted (their tokens are unknown), so a flaky backend makes cost an underestimate.
+
+**New requests while a job is running.** Several factory processes can safely work at once: `board.json`, job ids, `backlog.md` and the queue are guarded by a cross-process file lock (stale locks from a crashed process are taken over). `queue.max_concurrent` (default 1) caps how many jobs run at the same time across all processes. If you run `factory run` while the limit is reached, the request is queued instead (`--now` overrides); `factory submit` always queues; `factory worker` takes requests in order and never exceeds the limit (run `worker --watch` to keep it waiting for new ones; start several workers if the limit is above 1). A worker that crashes before its job started puts the request back in line; if the job had started, the request shows as `interrupted` and `factory resume <job>` continues it. `queue.max_queued` bounds the waiting list. **Not supported:** changing the requirement of a job that is already running; send a new request, or use `factory rework` once it is in needs-human.
+
 ## Safety model (what it does and does not guarantee)
 
-* **Git**: agents work in separate `git worktrees` outside the target repo, so uncommitted user changes are never touched. Branches `factory/<id>` and `factory/<id>-tests`. No push, ever; no force operations; agents may only run `git status/diff/log/show/add/commit/rev-parse/ls-files/blame/grep`. The one write to the user's checkout is the final `merge --no-ff`, and only when that checkout is on the base branch with a clean tree and the decision is APPROVE (or a human ran `approve`). If the base branch moved, it is merged into the feature branch and validation is re-run first.
+* **Git**: agents work in separate `git worktrees` outside the target repo, so uncommitted user changes are never touched. Branches `factory/<id>` and `factory/<id>-tests`. Agents can never push or force anything: they may only run `git status/diff/log/show/add/commit/rev-parse/ls-files/blame/grep`. Only the Orchestrator delivers, and only after APPROVE (or a human ran `approve`), in one of two modes set by `delivery.mode` in `config/runtime.yaml`: **`pull_request`** (the shipped default) pushes exactly one branch, `factory/<id>`, to the configured remote (never forced, never a base branch; the code refuses anything else) and opens a pull request into the base branch with the GitHub CLI using the person's own `gh auth` login, leaving your checkout untouched; **`merge`** does a local `merge --no-ff` into the base branch, only when that checkout is on it with a clean tree, and never pushes. Either way, if the base branch moved it is merged into the feature branch and validation is re-run first. The factory never merges the pull request: that is a person's decision.
 * **Tests**: the Test Agent writes tests from the spec only, in a separate worktree, in parallel with the Builder. Existing tests are protected from writes; any modified/deleted pre-existing test fails the round and blocks the merge. Validation commands that already fail on the untouched base are labelled `preexisting_failure`, not blamed on the change.
 * **Evidence**: every command any agent or the Orchestrator runs is appended to `jobs/<id>/evidence.jsonl` (command, cwd, exit code, duration, output tail, secrets redacted). A Test Agent report is rejected unless it actually ran a command.
 * **Never-PASS-by-absence**: a missing, malformed or failed review is never a PASS; the round escalates.
@@ -87,8 +143,14 @@ Tests: `python -m unittest discover -s tests -v`.
 ```
 factory/jobs/<id>/  job.json (orchestrator-owned)  facts.json  verify-commands.json  baseline.json  standards.md
                     repository-profile.md  spec.md  build.md  test-agent.md  decision.md  evidence.jsonl  logs/
+                    browser-plan.json (user-facing only, written by the Test Agent)
+                    usage.jsonl (one line per model call: tokens, estimated or reported)
+                    pr-body.md (pull_request delivery)
                     round-N/  required.json  test-agent-run.json  test-execution.json
+                              browser-check.json  browser-check.md  browser/ (screenshots, runner output, service logs)
                               review-{security,qa,code,ux,ui}.md  consolidated-findings.md  rework-complete.json
+factory/            board.json  status.md  status.json  queue.json  backlog.md  jobs/
+                    (each shared file has a `.lock` beside it only while a process is updating it)
 ```
 
 ## Status of each capability
@@ -108,7 +170,13 @@ The author's machine had no Python at the time of writing, so nothing below is i
 | Orchestration end-to-end (parallel builder/test agent, WAIT FOR ALL, rework, 2-round limit, escalation, approve, merge) | Written, not yet run (end-to-end tests use a scripted stub model, so they test plumbing only) |
 | Sandbox: path limits, write permissions, protected tests, command policy, timeouts, evidence | Written, not yet run (unit tests) |
 | Failure recovery (`recover`, `resume`) | Written, not yet run (one test) |
-| Git safety (worktrees, no push, clean-tree merge guard, base-moved re-validation) | Written, not yet run (merge path tested; base-moved path **untested**) |
+| Git safety (worktrees, clean-tree merge guard, base-moved re-validation) | Written, not yet run (merge path tested; base-moved path **untested**) |
+| Status report, token/cost accounting, test-count parsing | Tested with the stub model and parsers on sample output; **not seen against a real model backend or the real runners' output** (token usage fields vary by backend; unrecognised output yields "no counts") |
+| Cross-process locking and the request queue | Tested with real concurrent processes (lost-update stress on a counter and on `board.json`) and with simulated dead workers; never run with two real workers on a real repository |
+| Pull-request delivery (push `factory/<id>` only, `gh pr create`, retry via `approve`, reuse of an existing PR) | Tested against a local bare remote and a **fake `gh`**; never run against real GitHub or the real `gh` CLI |
+| Test-report rules: AC to test mapping, ten-class scenario checklist, user-facing spec sections | Written, not yet run (unit tests exist) |
+| Browser plan validation, result judging (`evaluate`), app start/stop, escalation when unavailable | Written, not yet run (unit and end-to-end tests with a fake runner) |
+| `core/browser/runner.cjs` against real Chromium (screenshots, overflow, axe/built-in a11y, keyboard walk, journeys) | **Verified on one planted-problem page** (Chromium via Playwright, Windows): screenshots, phone overflow, missing viewport tag, built-in a11y (missing alt), console error, unreachable `role=button`, a passing journey. **Not yet verified**: axe-core path, built-in contrast check, style fingerprint comparison, keyboard trap and focus-indicator detection, `screen.steps`, real apps. The opt-in test (`FACTORY_TEST_PLAYWRIGHT_DIR`) is skipped unless that variable is set |
 | Dashboard rendering and polling | Written, not yet opened in a browser |
 | Real command execution inside containers / resource limits | **Not implemented** |
 | Parallel jobs on one repository | **Not implemented** (one job at a time per run) |
@@ -118,4 +186,7 @@ The author's machine had no Python at the time of writing, so nothing below is i
 
 * Small models may struggle with the JSON action protocol; malformed replies are retried and fed back errors, but there is no per-model prompt tuning.
 * Verification commands are inferred from manifests. Repos that need services, databases or installed dependencies may not validate until you pass `--verify` or install dependencies yourself (the factory won't, by default).
-* `UX`/`UI Design` reviewers inspect code and diffs only; nothing renders the app or takes screenshots.
+* `UX`/`UI Design` reviewers are text-only models: they read the code and the browser check's measurements, and cannot look at the screenshots. Screenshots are kept for humans.
+* The browser check cannot sign in: apps that need a login (for example Potato) or seed data are only covered where journeys work without secrets, since credentials are never passed to it. Such features will usually need a human to run the journeys, or a test-only sign-in bypass in the repository.
+* Contrast is computed from styles; text over background images or gradients is not evaluated. The style comparison with existing screens is a fingerprint of a few properties, not a visual diff.
+* Chromium only; one app instance per job.

@@ -2,8 +2,9 @@
 
 The target repository's own working tree is never modified by agents: every job
 works in separate git worktrees outside the repo, so pre-existing uncommitted user
-changes are preserved. The only write to the target checkout is the final
-`git merge --no-ff`, and only when that checkout is on the base branch and clean.
+changes are preserved. In `merge` delivery the only write to the target checkout is the final
+`git merge --no-ff`, and only when that checkout is on the base branch and clean. In `pull_request`
+delivery nothing in the checkout changes: the single permitted push sends one `factory/<job-id>` branch.
 """
 import os
 import subprocess
@@ -101,6 +102,13 @@ def commits_ahead(cwd, base, ref="HEAD"):
     return int(out.stdout.strip() or 0) if out.returncode == 0 else 0
 
 
+def commits_made(cwd, ref, *excluding):
+    """Commits reachable from `ref` but from none of `excluding` (the branch's own work). 0 if a ref is missing."""
+    args = ["rev-list", "--count", ref] + ["^" + x for x in excluding if x]
+    out = git(cwd, *args, check=False)
+    return int(out.stdout.strip() or 0) if out.returncode == 0 else 0
+
+
 def changed_files(cwd, base, ref="HEAD"):
     """[(status, path)] for base...ref (changes made on the branch)."""
     out = git(cwd, "diff", "--name-status", "%s...%s" % (base, ref), check=False).stdout
@@ -125,6 +133,25 @@ def merge(cwd, ref, message=None, no_ff=False):
         git(cwd, "merge", "--abort", check=False)
         return False, (p.stdout + p.stderr).strip()[:400]
     return True, "merged"
+
+
+def remote_url(repo, remote):
+    """URL of a configured remote, or None."""
+    p = git(repo, "remote", "get-url", remote, check=False)
+    return p.stdout.strip() or None if p.returncode == 0 else None
+
+
+def push_branch(repo, remote, branch, timeout=180):
+    """Push one factory branch to `remote`. Never forced, never a base branch. -> (ok, message)"""
+    if not branch.startswith("factory/"):
+        raise GitError("refusing to push '%s': only factory/<job-id> branches are ever pushed" % branch)
+    try:
+        p = subprocess.run(["git", "-C", repo, "push", "--set-upstream", remote, "refs/heads/%s:refs/heads/%s" % (branch, branch)],
+                           capture_output=True, text=True, errors="replace", timeout=timeout,
+                           env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+    except subprocess.TimeoutExpired:
+        return False, "git push timed out after %ds" % timeout
+    return (p.returncode == 0), (p.stderr or p.stdout).strip()[-400:]
 
 
 def link_dependency_dirs(repo, worktree):
