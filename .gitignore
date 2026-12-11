@@ -1,0 +1,5 @@
+workspaces/
+__pycache__/
+*.pyc
+factory/jobs/*/logs/
+factory/jobs/*/.lock

@@ -1,0 +1,42 @@
+# Organisation standards the factory knows about and checks on its own.
+#
+# For every job, discovery looks for each standard's `signals` in the target repository.
+#   - signals found       -> ENFORCE: agents follow it and reviewers check it.
+#   - only the feature text mentions the area (applies_to_feature) -> ADVISORY: the standard is NOT introduced
+#     silently into a repository that doesn't use it; the spec writer raises it as an open question.
+#   - neither             -> not mentioned to agents.
+# Repositories that are not Coditas apps are therefore never forced onto Potato or Sunset.
+# Add a standard by adding a block; delete a block (or leave `standards:` empty) to switch it off.
+#
+# The rules below were written from internal Coditas app notes, which cite these docs. The two doc sites render client-side and could not be fetched when this file was written, so please check
+# the rules against the pages linked in `docs`.
+
+standards:
+  potato_login:
+    name: Potato (Login with Coditas)
+    docs: https://potato.coditas.org/docs/auth/overview
+    applies_to_feature: [login, log in, sign in, sign-in, signin, sso, oauth, authentication, authorization, session, token, logout]
+    signals:
+      dependencies: []
+      keywords: [potato.coditas, POTATO_, potato-register-action, decode_potato_token]
+    checked_by: [spec_writer, security, qa, code]
+    rules:
+      - Sign-in goes through Potato (Login with Coditas). Do not add a separate username/password login or another identity provider.
+      - Verify Potato tokens on the server before trusting them (RS256 signature against Potato's JWKS, issuer, audience, expiry). Resolve the user from the verified identity (email), never from client-supplied fields.
+      - Potato client_id and client_secret come from environment or secret config. They must never appear in source, logs, error messages, or the frontend bundle.
+      - Callback and redirect URLs must be ones registered on the Potato app. Do not widen them or accept arbitrary redirect targets.
+      - Access is still decided by the app's own authorization after Potato proves who the user is. Every new endpoint needs an explicit permission check.
+  sunset_ui:
+    name: Sunset UI
+    docs: https://sunset-ui.therixai.com/docs/getting-started
+    applies_to_feature: [ui, page, screen, form, button, modal, dialog, table, dashboard, component, frontend, layout]
+    signals:
+      dependencies: ["@coditas-ai/sunset-ui"]
+      keywords: [sunset-ui, SunsetProvider]
+    checked_by: [spec_writer, builder, ux, ui_design, code]
+    rules:
+      - Use Sunset UI components wherever Sunset has one. Do not hand-roll the same thing or add another component library for it.
+      - Read the installed library's own docs before writing Sunset code (node_modules/@coditas-ai/sunset-ui/agents/global.md, rules.md, agents/components/<name>.md).
+      - Sunset components are sealed. Never pass className, style, asChild or render to them, and never set --sunset-* or --sn-* variables. Layout goes through layout props or your own wrapper element.
+      - Components Sunset lacks stay project components and must read Sunset's semantic tokens (no hard-coded colours, fonts or spacing).
+      - Keep Sunset's cascade-layer order in the app CSS intact and follow the repository's page/shell conventions (page header, spacing, overlays).

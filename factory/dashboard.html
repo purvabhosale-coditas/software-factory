@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Software factory</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#f6f6f9; --card:#fff; --line:#e2e2e9; --ink:#1b1b22; --mute:#737384; --pass:#1f9d55; --changes:#d9534f;
+          --pending:#c8c8d2; --human:#e8590c; --accent:#7a1fd1; --run:#2563eb; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 system-ui,sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:14px 24px; display:flex; align-items:baseline; gap:14px; flex-wrap:wrap; border-bottom:1px solid var(--line); background:#fff; }
+  h1 { margin:0; font-size:18px; }
+  #status { color:var(--mute); font-size:12px; margin-left:auto; }
+  #status.err { color:var(--changes); }
+  .flow { padding:8px 24px 0; color:var(--mute); font-size:12px; }
+  .board { display:grid; grid-template-columns:repeat(8,minmax(190px,1fr)); gap:12px; padding:14px 24px 28px; align-items:start; overflow-x:auto; }
+  .col h2 { margin:0 0 8px; font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--mute); display:flex; justify-content:space-between; }
+  .col.needs-human h2 { color:var(--human); }
+  .drop { min-height:70px; display:flex; flex-direction:column; gap:8px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px; cursor:pointer; }
+  .card:hover { border-color:var(--accent); }
+  .card.needs-human { border:2px solid var(--human); background:#fff6ef; box-shadow:0 0 0 3px #e8590c22; }
+  .card.failed { border:2px solid var(--changes); }
+  .card .id { font-weight:600; font-size:13px; }
+  .card .feat { margin:2px 0; font-size:13px; }
+  .card .meta { color:var(--mute); font-size:11px; }
+  .badge { display:inline-block; margin:4px 4px 0 0; padding:1px 7px; border-radius:10px; font-size:11px; font-weight:600; color:#fff; background:var(--pending); }
+  .badge.human, .badge.needs-human { background:var(--human); } .badge.failed { background:var(--changes); }
+  .badge.run, .badge.in_progress { background:var(--run); } .badge.ok, .badge.completed, .badge.passed, .badge.APPROVE { background:var(--pass); }
+  .badge.interrupted { background:#a16207; } .badge.ESCALATE { background:var(--human); }
+  .agents { display:flex; gap:3px; margin-top:6px; flex-wrap:wrap; }
+  .dot { font-size:10px; padding:1px 5px; border-radius:4px; background:#fff; border:1px dashed var(--pending); color:var(--mute); }
+  .dot.running { border:1px solid var(--run); color:var(--run); } .dot.completed { background:var(--pass); border-color:var(--pass); color:#fff; }
+  .dot.failed { background:var(--changes); border-color:var(--changes); color:#fff; }
+  .rounds { margin-top:8px; display:flex; flex-direction:column; gap:4px; }
+  .row { display:flex; align-items:center; gap:3px; }
+  .row .r { width:22px; font-size:10px; color:var(--mute); }
+  .chip { flex:1; text-align:center; font-size:10px; padding:2px 0; border-radius:4px; color:#fff; background:var(--pending); }
+  .chip.PASS { background:var(--pass); } .chip.CHANGES { background:var(--changes); }
+  .chip.pending { background:#fff; color:var(--mute); border:1px dashed var(--pending); }
+  .chip.not_required { background:#f0f0f4; color:#aaa; }
+  .reason { margin-top:6px; font-size:11px; color:var(--human); }
+  .empty { color:var(--mute); font-size:12px; padding:4px 2px; }
+  #banner { margin:14px 24px 0; padding:24px; text-align:center; color:var(--mute); background:#fff; border:1px dashed var(--line); border-radius:8px; display:none; }
+  dialog { border:1px solid var(--line); border-radius:10px; padding:0; width:min(920px,94vw); height:min(82vh,760px); }
+  dialog::backdrop { background:#0006; }
+  .dlg { display:flex; flex-direction:column; height:100%; }
+  .dlg header { justify-content:space-between; }
+  .tabs { display:flex; gap:2px; flex-wrap:wrap; padding:8px 14px 0; border-bottom:1px solid var(--line); }
+  .tab { border:0; background:none; padding:6px 9px; cursor:pointer; border-bottom:2px solid transparent; color:var(--mute); font:inherit; font-size:12px; }
+  .tab.on { color:var(--ink); border-color:var(--accent); }
+  pre { flex:1; margin:0; padding:14px; overflow:auto; white-space:pre-wrap; word-break:break-word; font:12px/1.5 ui-monospace,Consolas,monospace; }
+  .info { padding:8px 14px; font-size:12px; color:var(--mute); border-bottom:1px solid var(--line); }
+  button.x { border:0; background:none; font-size:20px; cursor:pointer; }
+</style>
+</head>
+<body>
+<header><h1>Software factory</h1><span id="status">loading…</span></header>
+<div class="flow">discovery → spec → build ∥ test → test run → review (security · qa · code · ux · ui) → approval → merged &nbsp;|&nbsp; escalations wait in <b style="color:var(--human)">needs human</b>. Read-only view of board.json.</div>
+<div id="banner"></div>
+<main class="board" id="board"></main>
+
+<dialog id="dlg"><div class="dlg">
+  <header><strong id="dlg-title"></strong><button class="x" onclick="dlg.close()" aria-label="Close">×</button></header>
+  <div class="info" id="info"></div>
+  <div class="tabs" id="tabs"></div>
+  <pre id="body"></pre>
+</div></dialog>
+
+<script>
+const COLS = [
+  ["discovery","Discovery",["queued","discovery"]], ["spec","Spec",["spec"]], ["build","Build + Test",["implement","rework"]],
+  ["test_execution","Test run",["test_execution"]], ["review","Review",["review"]], ["approval","Approval",["approval","merging"]],
+  ["merged","Merged",["merged"]], ["needs-human","Needs human",["needs-human","failed"]]];
+const KEYS = ["security","qa","code","ux","ui"];
+const ROLE_LABEL = {repository_discovery:"discovery", spec_writer:"spec", builder:"builder", test_agent:"test",
+                    security:"sec", qa:"qa", ux:"ux", ui_design:"ui", code:"code", approver:"approver"};
+const FILES_ALWAYS = ["repository-profile.md","standards.md","spec.md","build.md","test-agent.md","decision.md","baseline.json","evidence.jsonl"];
+const dlg = document.getElementById("dlg");
+let jobs = [], lastText = "";
+
+const el = (t, c, x) => { const e = document.createElement(t); if (c) e.className = c; if (x != null) e.textContent = x; return e; };
+const badge = (text, cls) => el("span", "badge " + (cls || text), text);
+
+function chipRow(label, reviews) {
+  const row = el("div", "row"); row.append(el("span", "r", label));
+  KEYS.forEach(k => { const v = (reviews || {})[k] || "pending"; row.append(Object.assign(el("span", "chip " + v, k), {title: k + ": " + v})); });
+  return row;
+}
+
+function card(j) {
+  const c = el("div", "card " + (j.stage === "needs-human" ? "needs-human" : j.stage === "failed" ? "failed" : ""));
+  c.append(el("div", "id", j.id), el("div", "feat", j.feature),
+           el("div", "meta", j.repository + " · " + j.branch));
+  const b = el("div");
+  b.append(badge(j.status));
+  if (j.stage === "rework") b.append(badge("rework", "run"));
+  if (j.test_execution && j.test_execution !== "pending") b.append(badge("tests " + j.test_execution, j.test_execution === "passed" ? "ok" : j.test_execution === "running" ? "run" : "failed"));
+  if (j.decision && j.decision !== "pending") b.append(badge(j.decision));
+  c.append(b);
+  const ag = el("div", "agents");
+  Object.entries(j.agents || {}).forEach(([r, s]) => ag.append(Object.assign(el("span", "dot " + s, ROLE_LABEL[r] || r), {title: r + ": " + s})));
+  c.append(ag);
+  if (j.round > 0) {
+    const rs = el("div", "rounds");
+    (j.history || []).forEach(h => rs.append(chipRow("R" + h.round, h.reviews)));
+    rs.append(chipRow("R" + j.round, j.reviews));
+    c.append(rs);
+  }
+  if (j.reason) c.append(el("div", "reason", j.reason));
+  (j.warnings || []).forEach(w => c.append(el("div", "reason", "⚠ " + w)));
+  c.append(el("div", "meta", "updated " + (j.updated_at || "").replace("T", " ").slice(0, 19)));
+  c.onclick = () => openJob(j);
+  return c;
+}
+
+function render() {
+  const board = document.getElementById("board"); board.replaceChildren();
+  document.getElementById("banner").style.display = jobs.length ? "none" : "block";
+  document.getElementById("banner").textContent = "No jobs yet. Run:  python factory.py <repository> run \"<feature>\"";
+  COLS.forEach(([key, label, stages]) => {
+    const items = jobs.filter(j => stages.includes(j.stage));
+    const col = el("section", "col " + key), h = el("h2", null, label); h.append(el("span", null, items.length));
+    const drop = el("div", "drop");
+    items.length ? items.forEach(j => drop.append(card(j))) : drop.append(el("div", "empty", "—"));
+    col.append(h, drop); board.append(col);
+  });
+}
+
+async function poll() {
+  const st = document.getElementById("status");
+  try {
+    const r = await fetch("board.json?t=" + Date.now(), {cache: "no-store"});
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const text = await r.text();
+    if (text !== lastText) { lastText = text; jobs = JSON.parse(text).jobs || []; render(); }
+    st.className = ""; st.textContent = jobs.length + " job(s) · last refresh " + new Date().toLocaleTimeString();
+  } catch (e) {
+    st.className = "err";
+    st.textContent = "cannot read board.json (" + e.message + "). Serve this folder: python -m http.server  · last ok " + (lastText ? "earlier" : "never");
+  }
+}
+
+async function openJob(j) {
+  const base = "jobs/" + j.id + "/";
+  const rounds = Math.max(j.round || 0, (j.history || []).length);
+  const names = FILES_ALWAYS.slice();
+  for (let n = 1; n <= rounds; n++) {
+    ["round-" + n + "/test-execution.json", "round-" + n + "/consolidated-findings.md", "round-" + n + "/human-rework.md"].forEach(x => names.push(x));
+    ["security","qa","code","ux","ui"].forEach(k => names.push("round-" + n + "/review-" + k + ".md"));
+  }
+  const found = [];
+  await Promise.all(names.map(async n => {
+    try { const r = await fetch(base + n, {cache: "no-store"}); if (r.ok) found.push([n, await r.text()]); } catch (e) {}
+  }));
+  found.sort((a, b) => names.indexOf(a[0]) - names.indexOf(b[0]));
+  document.getElementById("dlg-title").textContent = j.id + " — " + j.stage;
+  const models = Object.entries(j.models || {}).map(([r, m]) => (ROLE_LABEL[r] || r) + "=" + (m.alias || "?")).join("  ");
+  document.getElementById("info").textContent = "branch " + j.branch + " · base " + j.base_branch + " · models: " + models;
+  const tabs = document.getElementById("tabs"), body = document.getElementById("body");
+  tabs.replaceChildren();
+  const show = i => { [...tabs.children].forEach((t, k) => t.classList.toggle("on", k === i)); body.textContent = found[i][1]; };
+  found.forEach(([n], i) => { const t = el("button", "tab", n.replace("review-", "").replace(".md", "").replace("-execution.json", "-exec")); t.onclick = () => show(i); tabs.append(t); });
+  found.length ? show(0) : (body.textContent = "No files yet.");
+  dlg.showModal();
+}
+
+poll(); setInterval(poll, 3000);
+</script>
+</body>
+</html>

@@ -1,0 +1,67 @@
+# Model registry. Agents refer to model ALIASES only; nothing else in the factory names a model.
+# Change a model by editing this file or the environment variables below. No code changes needed.
+#
+# Providers:
+#   openai_compatible  POST {endpoint}/chat/completions (vLLM, Ollama, llama.cpp, TGI, LM Studio, most gateways)
+#   command            run an executable: JSON {"messages":[...],"max_tokens":N,"temperature":T} on stdin,
+#                      reply text on stdout. Use this for any inference interface not covered above.
+#
+# The competition's inference interface is not known to this repository. Point an alias at it with one of the
+# providers above (or write a small wrapper script and use `command`). Nothing here has been tested against a
+# real model yet: run `python factory.py doctor` to check connectivity.
+# API keys are never stored here: api_key_env names the environment variable that holds the key.
+
+models:
+  model_a:
+    provider: openai_compatible
+    endpoint: ${FACTORY_MODEL_A_ENDPOINT}        # e.g. http://localhost:8000/v1
+    model: ${FACTORY_MODEL_A_ID}
+    api_key_env: FACTORY_MODEL_A_KEY
+    context_window: 32768
+    max_output_tokens: 4096
+    temperature: 0.2
+    timeout_seconds: 180
+    retries: 3
+  model_b:
+    provider: openai_compatible
+    endpoint: ${FACTORY_MODEL_B_ENDPOINT:-${FACTORY_MODEL_A_ENDPOINT}}
+    model: ${FACTORY_MODEL_B_ID:-${FACTORY_MODEL_A_ID}}
+    api_key_env: FACTORY_MODEL_B_KEY
+    context_window: 32768
+    max_output_tokens: 4096
+    temperature: 0.2
+    timeout_seconds: 180
+    retries: 3
+  model_c:
+    provider: openai_compatible
+    endpoint: ${FACTORY_MODEL_C_ENDPOINT:-${FACTORY_MODEL_A_ENDPOINT}}
+    model: ${FACTORY_MODEL_C_ID:-${FACTORY_MODEL_A_ID}}
+    api_key_env: FACTORY_MODEL_C_KEY
+    context_window: 32768
+    max_output_tokens: 4096
+    temperature: 0.2
+    timeout_seconds: 180
+    retries: 3
+
+# Which alias serves which agent role. Different roles can use different models.
+agents:
+  repository_discovery:
+    model: model_a
+  spec_writer:
+    model: model_b
+  builder:
+    model: model_c
+  test_agent:
+    model: model_a
+  security:
+    model: model_b
+  qa:
+    model: model_c
+  ux:
+    model: model_a
+  ui_design:
+    model: model_b
+  code:
+    model: model_c
+  approver:
+    model: model_a

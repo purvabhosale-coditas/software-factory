@@ -1,0 +1,19 @@
+# Runtime behaviour of the factory (not tied to any model or repository).
+
+max_review_rounds: 2            # automatic rework rounds before a job goes to needs-human
+max_human_reworks: 2            # how many times `factory rework` may be used on one job
+agent_attempts: 2               # an agent that fails (model error, rejected output) is retried this many times
+command_timeout_seconds: 600    # per command an agent runs
+verify_timeout_seconds: 900     # per verification command (tests, lint, build) run by the Orchestrator
+max_observation_chars: 6000     # command/file output shown to a model per step
+allow_dependency_install: false # agents may not run npm/pip/... install unless you turn this on
+link_dependencies: true         # reuse already-installed node_modules/.venv (only when git-ignored) in worktrees
+baseline_validation: true       # run verification commands on the untouched base first, to spot pre-existing failures
+
+# Which discovered command kinds the Orchestrator runs as validation: test, typecheck, lint, build
+verify_kinds: [test, typecheck, lint, build]
+
+max_steps:
+  default: 40
+  builder: 80
+  test_agent: 60
