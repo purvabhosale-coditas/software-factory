@@ -17,6 +17,12 @@
   factory amend <job-id|request-id> "<change>"                  change the requirement of a job that is not delivered yet
         (a running job applies it at its next stage boundary; the spec is revised and only the delta is rebuilt and re-reviewed)
   factory cancel <job-id|request-id> ["<reason>"]               stop a job that is not delivered; its branch and evidence stay
+  factory finish [--message "<text>"] [--force]                 report DONE to Factory Floor (your first done fixes your finish time;
+        refused while a job or request is still open, unless --force)
+  factory floor [status|preview|test|baseline]                  reporting to Factory Floor: state, the messages it would send (nothing is
+        sent), send one heartbeat now, or start the totals from now (rehearsal runs excluded)
+  factory questions [<job-id>]                                  what the factory is asking a human: open spec questions and jobs that need a decision
+  factory answer <job-id> <Q-n> "<answer>" | --default          answer a spec question (--default keeps the spec's assumption)
   factory doctor
 """
 import json
@@ -28,7 +34,7 @@ from .model_adapter import ConfigError, ModelError
 from . import status_report
 from .orchestrator import ROLES, Factory, FactoryError
 
-COMMANDS = {"next", "status", "resume", "approve", "rework", "doctor", "help", "worker", "report", "history", "amend", "cancel", "dashboard"}
+COMMANDS = {"next", "status", "resume", "approve", "rework", "doctor", "help", "worker", "report", "history", "amend", "cancel", "dashboard", "questions", "answer", "finish", "floor"}
 REPO_COMMANDS = {"init", "run", "submit"}
 
 
@@ -89,6 +95,8 @@ def main(argv=None):
         repo_flag = _pop_flag(args, "--repo")
         now_switch, watch_switch = _pop_switch(args, "--now"), _pop_switch(args, "--watch")
         no_worker, port_flag = _pop_switch(args, "--no-worker"), _pop_flag(args, "--port")
+        default_switch, force_switch = _pop_switch(args, "--default"), _pop_switch(args, "--force")
+        message_flag = _pop_flag(args, "--message")
         if args[0] in COMMANDS:
             cmd, repo = args[0], (repo_flag[0] if repo_flag else None)
             rest = args[1:]
@@ -141,6 +149,36 @@ def main(argv=None):
                 else "worker off: queue tickets here, run them with: python factory.py worker"))
             server.serve_forever()
             return 0
+        if cmd == "finish":
+            res = f.finish_factory(message_flag[0] if message_flag else "", force=force_switch)
+            if res["sent"]:
+                print("done reported to Factory Floor: %s" % res["message"])
+                return 0
+            print("done was NOT accepted (%s). Nothing is marked finished; fix it and run: factory finish" % (res["error"] or "no reply"), file=sys.stderr)
+            return 1
+        if cmd == "floor":
+            return _floor(f, rest[0] if rest else "status")
+        if cmd == "questions":
+            qs = [q for q in f.open_questions() if not rest or q["job"] == rest[0]]
+            ds = [d for d in f.pending_decisions() if not rest or d["job"] == rest[0]]
+            if not qs and not ds:
+                print("nothing is waiting for you")
+            for q in qs:
+                print("%s %s  [%s]\n    %s%s" % (q["job"], q["id"], "blocking" if q["blocking"] else "the job carries on meanwhile",
+                                               q["text"], ("\n    default assumed: " + q["default"]) if q.get("default") else ""))
+                print('    answer: factory answer %s %s "<answer>"   (or --default to keep the assumption)' % (q["job"], q["id"]))
+            for d in ds:
+                print("%s  [%s]  needs a decision: %s\n    options: %s" % (d["job"], d["stage"], d["reason"], ", ".join(
+                    "factory %s %s%s" % (a, d["job"], ' "<note>"' if a in ("rework", "amend") else "") for a in d["actions"])))
+            return 0
+        if cmd == "answer":
+            if len(rest) < 2 or (len(rest) < 3 and not default_switch):
+                raise FactoryError('usage: factory answer <job-id> <Q-n> "<answer>"   or   factory answer <job-id> <Q-n> --default')
+            res = f.answer_question(rest[0], rest[1], None if default_switch else rest[2])
+            print("%s: %s %s%s" % (rest[0], rest[1], "kept at the default" if default_switch else "answered", (". " + res["note"]) if res["note"] else ""))
+            if res["applied_now"]:
+                _print_job(res["job"])
+            return 0
         if cmd == "history":
             rows = int(rest[0]) if rest and rest[0].isdigit() else 20
             print(status_report.render_history(status_report.read_history(status_report.history_path(f), last=rows)), end="")
@@ -155,7 +193,11 @@ def main(argv=None):
         if cmd == "worker":
             f.recover()
             print("worker started (max %d job(s) at once across all workers)%s" % (f.queue_limits()[0], "; watching for new requests" if watch_switch else ""))
-            ran = f.work_queue(watch=watch_switch, on_job=_print_job)
+            f._heartbeat_start()   # a worker is a long-lived process: Factory Floor hears a heartbeat every minute, idle or not
+            try:
+                ran = f.work_queue(watch=watch_switch, on_job=_print_job)
+            finally:
+                f._heartbeat_stop()
             print("queue empty: %d request(s) processed" % len(ran))
             return 0 if all(j["status"] in ("completed", "needs-human", "cancelled") for j in ran) else 1
 
@@ -204,6 +246,47 @@ def main(argv=None):
     except (FactoryError, ConfigError, GitError) as e:
         print("error: %s" % e, file=sys.stderr)
         return 2
+
+
+def _floor(f, what):
+    from . import floor_report
+    cfg = f.floor.cfg()
+    if what == "baseline":
+        print("totals (tokens, cost, interventions, progress) now count from %s" % floor_report.set_baseline(f.fdir))
+        return 0
+    if what == "preview":
+        for m in f.floor.preview():
+            print(json.dumps(m, indent=2))
+        print("(nothing was sent; the team token is never part of a message)")
+        return 0
+    if what == "test":
+        if cfg["mode"] == "off":
+            print("reporting is off: %s" % (cfg["error"] or "set FACTORY_REPORT_URL and FACTORY_REPORT_TOKEN"), file=sys.stderr)
+            return 1
+        heartbeat = f.floor.preview()[1]
+        code, reply, err = f.floor._deliver(heartbeat, critical=True)
+        if code == 202:
+            print("accepted (HTTP 202)%s" % (": " + json.dumps(reply) if reply and not reply.get("dry_run") else " (dry run: nothing was sent)" if reply else ""))
+            return 0
+        print("not accepted: %s" % (err or "HTTP %s" % code), file=sys.stderr)
+        return 1
+    if what != "status":
+        raise FactoryError("usage: factory floor [status|preview|test|baseline]")
+    print("reporting:        %s%s" % (cfg["mode"], (" (%s)" % cfg["error"]) if cfg["error"] else ""))
+    print("server:           %s" % (cfg.get("host") or "not set"))
+    print("token:            %s" % ("set (not shown)" if cfg["token"] else "not set"))
+    print("heartbeat every:  %d s" % cfg["interval_seconds"])
+    print("stages:           %s" % ", ".join(cfg["stages"]))
+    print("interventions:    %d (since the baseline: %s)" % (floor_report.interventions_total(f.fdir), floor_report.baseline(f.fdir) or "none set"))
+    try:
+        with open(os.path.join(f.fdir, "floor-status.json"), "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        print("last send:        %s (HTTP %s)%s" % (st.get("last_ok") or "never accepted", st.get("last_http"), (" - " + st["last_error"]) if st.get("last_error") else ""))
+    except (OSError, ValueError):
+        print("last send:        nothing sent yet by a running factory")
+    fin = f.floor.finished()
+    print("finished:         %s" % (("yes: " + fin.get("message", "")) if fin else "no"))
+    return 0
 
 
 def _doctor(f):

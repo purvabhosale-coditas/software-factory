@@ -102,6 +102,10 @@ python factory.py report                         # write + print the status repo
 python factory.py history [rows]                 # tokens, cost, tests, commits and station over time (factory/status-history.jsonl)
 python factory.py amend <job-id|q-id> "change"   # change the requirement of a job that is not delivered yet (see below)
 python factory.py cancel <job-id|q-id> ["why"]   # stop a job that is not delivered; its branch and evidence stay
+python factory.py floor [status|preview|test|baseline]  # Factory Floor reporting: state / the messages it would send / send one now / start totals from now
+python factory.py finish [--message "..."]       # report DONE to Factory Floor (compulsory at the end; your first done fixes your finish time)
+python factory.py questions [job-id]             # what the factory is asking you: open spec questions and jobs that need a decision
+python factory.py answer <job-id> Q-1 "text"     # answer a spec question (or --default to keep the spec's assumption)
 python factory.py resume [job-id]                # continue interrupted jobs from their last valid stage
 python factory.py approve <job-id>               # human approves a needs-human job → validated, then the pull request is opened (or merged); also retries a failed PR step
 python factory.py rework <job-id> "note"         # human sends a needs-human job back to the Builder (+2 rounds, max 2 times)
@@ -142,7 +146,60 @@ Every value comes from the run itself: **tests** are parsed from the test runner
 
 This is a ticket **form**, not a link to ProofHub, Jira or GitHub: nothing is fetched from those systems and nothing is written back to them (the pull request is the only record outside the factory).
 
-What the server is and is not. It listens on `127.0.0.1` only, checks the `Host` header (DNS rebinding) and refuses a cross-site `Origin`; the write needs a random token that only the page it serves receives, and a JSON content type. It serves only what the dashboard reads (board, status, history, queue, backlog, job reports), never other files. Inputs are length-capped and the repository must be a real git repository. There are **no user accounts**: anyone who can reach `127.0.0.1:<port>` on your machine can submit tickets, and a ticket makes agents run commands against that repository, so do not expose the port (no `--host` option exists on purpose) and treat it as a single-user tool. Because tickets go through the normal queue, a request that fails validation (no model configured, bad `delivery.mode`) is refused at the form with the reason, not later.
+What the server is and is not. It listens on `127.0.0.1` only, checks the `Host` header (DNS rebinding) and refuses a cross-site `Origin`; every write (tickets, answers, job actions) needs a random token that only the page it serves receives, and a JSON content type. It serves only what the dashboard reads (board, status, history, queue, backlog, job reports), never other files. Inputs are length-capped and the repository must be a real git repository. There are **no user accounts**: anyone who can reach `127.0.0.1:<port>` on your machine can submit tickets, and a ticket makes agents run commands against that repository, so do not expose the port (no `--host` option exists on purpose) and treat it as a single-user tool. Because tickets go through the normal queue, a request that fails validation (no model configured, bad `delivery.mode`) is refused at the form with the reason, not later.
+
+## Reporting to Factory Floor (the buildathon's live screen)
+
+The organisers' reporting guide asks every factory to send small JSON messages to `POST http://SERVER:8787/v1/events` with `Authorization: Bearer <team token>`. This factory does it on its own thread, outside every agent loop.
+
+**Set up** (the address and token are given on the day). Put them in the environment, never in a file:
+
+```
+set FACTORY_REPORT_URL=http://SERVER:8787/v1/events
+set FACTORY_REPORT_TOKEN=ft_...
+python factory.py floor preview     # exactly what would be sent; nothing leaves the machine
+python factory.py floor test        # send one heartbeat now and show the server's answer
+python factory.py floor baseline    # start the totals NOW, so rehearsal runs are not counted
+python factory.py dashboard         # or `worker --watch`: a long-lived process keeps the heartbeat going, even when idle
+```
+
+Reporting is `auto`: it turns on when both values are set. `report.dry_run: true` (or `FACTORY_REPORT_DRY_RUN=1`) writes the messages to `factory/floor-dryrun.jsonl` and sends nothing, so the whole flow, `finish` included, can be rehearsed. `python factory.py floor` shows the state; the dashboard shows a "Factory Floor: reporting OK, last accepted 12 s ago" line that turns red when nothing has been accepted for three heartbeats, which is when the screen would show you as STALLED.
+
+**What is sent, against the guide:**
+
+| Guide | What this factory sends |
+|---|---|
+| `pipeline` at the start | Eight stages, in order: `discovery, spec, build, test, browser, review, approval, deliver` (rename them under `report.stage_names`). Sent first, and again after a failed send. Rework counts as build, an amendment as spec, waiting for an answer as spec. |
+| `heartbeat` every 60 s | `stage`, `status`, `now` (one line, at most 200 characters), `progress`, `tests`, `agents_active`, `human_interventions`, `links.repo`, `usage`. Sent every `report.interval_seconds` (10 to 60) for as long as the process lives, **even when idle**. |
+| Extra message when stage or status changes | `stage_change`, queued at the moment the board changes, so quick transitions are not missed. |
+| `status` | `working` while a job runs; `waiting_on_human` when a job needs a person (a decision or an answer) **and when the factory is idle waiting for a ticket**; `blocked` for a failed, interrupted or orphaned job; `done` only after `finish`. |
+| `progress` | Done and total from the backlog if there is one, else delivered jobs and all jobs (plus queued requests), since the baseline. |
+| `tests` | Passed and failed from the test runner's own output. **Omitted** when the runner prints no counts; never guessed. |
+| `human_interventions` | A running total of what a person did after the first request: approve, send back, amend, an answer that is not "keep the default", resume, cancel. Submitting the ticket and "keep the default" do not count. It is a plain log you can check: `factory/interventions.jsonl`. Each action also sends a `human_intervention` message. |
+| `links` | `repo` (the remote of the newest job's repository, as a browsable address with any credentials removed). There is no `deploy` link: this factory opens pull requests, it does not deploy. A pull request or merge sends an `artifact` message with its address. |
+| `usage` | Running totals per **model id** (not our alias): `input_tokens`, `output_tokens`, `cache_read_tokens` when the backend reports them, `cost_usd` only when every call of that model has a price in `config/models.yaml` (otherwise the server prices it). Tokens are the backend's own figures; **estimates from text length are used only for a model whose backend reported nothing at all**, and the screen cannot tell them from measured ones. Totals cover every job since the baseline. |
+| `done` | **Only** when a person runs `factory finish` (or presses **Finish run** on the dashboard). Your first `done` fixes your finish time, so it is never automatic. It is refused while a job or queued request is open or nothing has been delivered (`--force` overrides); if the server does not accept it, nothing is marked finished and you can retry. After `finish`, heartbeats say `done`; if work starts again the screen goes back to working, as the guide says. |
+
+**Rules the code keeps.** Reporting can never hurt the run: every error is caught, requests time out after 5 s, sending is on its own thread, and a refused or lost message is dropped (only `pipeline`, `human_intervention` and `done` are treated as must-send, and only `done` is retried). At most `report.max_per_minute` messages go out a minute (default 20, the server allows 30); the rest are dropped, since the next heartbeat carries the state anyway. A 429 backs off for 30 s; a 401 says the token was rejected; a 400 keeps the server's `problems` list in `factory/floor-status.json` and the log. The token is read from the environment only: it is never in a config file, a log, `floor-status.json` (which names only the host), the dashboard or any message.
+
+**Not verified:** nothing has been sent to the real Factory Floor server, because its address and token are not known yet. It is tested over real HTTP against a stand-in server that checks the headers, the stage names against the pipeline, the limits and the replies. Run `floor test` once with the real address and token before the event.
+
+## Questions the factory asks
+
+Whenever the factory needs a person, it says so in one place: the dashboard's **Needs you** panel (and `python factory.py questions`). There are two kinds.
+
+**Spec questions.** The Spec Writer is told to put anything unclear under `## Open questions`, one bullet each, ending with the assumption it built on (`- Should dates be shown in UTC or local time? Default: UTC.`). After the spec is written the Orchestrator reads that section (plain text parsing, no model) and records every real question in `jobs/<id>/questions.json`; "None" asks nothing, and a question already recorded is never asked twice. What happens next depends on `questions.mode` in `config/runtime.yaml`:
+
+| Mode | Behaviour |
+|---|---|
+| `assume` (default) | The job carries on with the stated assumption. The question waits on the dashboard. If you answer differently, the answer becomes an amendment: applied at the next stage boundary, the spec is revised and only the delta is redone. "Keep the default" changes nothing. |
+| `ask` | The job stops after the spec, at stage `needs-answer`, and builds nothing until every question is answered. When the **last** one is answered the job continues, and all the answers are applied in one spec revision. |
+
+An answer is not a change of mind, so it does **not** use up `amend.max_per_job`. Each answer is shown to every later agent as "Amendment N: Answer to open question Q-n (...): ...", and the Spec Writer is told to take the settled question out of `## Open questions`. Answer on the dashboard, or `factory answer <job> Q-1 "text"` / `factory answer <job> Q-1 --default`. Once a job is delivered or cancelled its questions can no longer change anything and are refused.
+
+**Decisions.** A job that stopped and needs a person (a review round still failing after the limit, an approver that escalated, a pull request that could not be opened, a browser check that could not run, a crash) is not a stored question: its reason is the question. The panel shows the reason with the actions that make sense for it: **Approve and deliver** (asks you to confirm; the same as `factory approve`), **Send back with note** (`factory rework`, shown only once the job has been through review), **Resume**, **Amend with note**, **Cancel job** (asks you to confirm). Each button does exactly what the CLI command of the same name does and nothing the CLI cannot. An action that continues a job (approve, resume, the last answer) runs in the background in the dashboard's process; a refusal ("already delivered", "the note is needed") comes back at once and is shown on the card.
+
+The panel exists only when the page is served by `python factory.py dashboard` (it needs the token that server hands to its own page); the plain static server stays read-only. A card keeps what you have typed in it while the panel refreshes. The browser tab title shows how many items wait for you.
 
 ## Changing a request mid-way
 
@@ -177,12 +234,14 @@ factory/jobs/<id>/  job.json (orchestrator-owned)  facts.json  verify-commands.j
                     browser-plan.json (user-facing only, written by the Test Agent)
                     usage.jsonl (one line per model call: tokens, estimated or reported)
                     pr-body.md (pull_request delivery)
+                    questions.json (open questions from the spec, and their answers)
                     amendments.json  spec-before-amendment-N.md  decision-before-amendment-N.md  amendments/batch-N.json (amend only)
                     cancel.json (cancel only)
                     round-N/  required.json  test-agent-run.json  test-execution.json
                               browser-check.json  browser-check.md  browser/ (screenshots, runner output, service logs)
                               review-{security,qa,code,ux,ui}.md  consolidated-findings.md  rework-complete.json
 factory/            board.json  status.md  status.json  status-history.jsonl  queue.json  backlog.md  jobs/
+                    Factory Floor: interventions.jsonl  floor-status.json  floor-baseline.json  finished.json  floor-dryrun.jsonl (dry run only)
                     (each shared file has a `.lock` beside it only while a process is updating it)
 ```
 
@@ -206,6 +265,8 @@ The author's machine had no Python at the time of writing, so nothing below is i
 | Git safety (worktrees, clean-tree merge guard, base-moved re-validation) | Written, not yet run (merge path tested; base-moved path **untested**) |
 | Status report, token/cost accounting, test-count parsing | Tested with the stub model and parsers on sample output; **not seen against a real model backend or the real runners' output** (token usage fields vary by backend; unrecognised output yields "no counts") |
 | Cross-process locking and the request queue | Tested with real concurrent processes (lost-update stress on a counter and on `board.json`) and with simulated dead workers; never run with two real workers on a real repository |
+| Reporting to Factory Floor (pipeline, 60 s heartbeat even when idle, stage changes, interventions, artifacts, usage per model, `finish`) | Tested over real HTTP against a **stand-in server** (headers, stage names, limits, 401/400/429/unreachable, rate budget, dry run, `done` rules). **Never run against the real Factory Floor**: its address and token are given on the day. Whether the real server accepts our extra `artifact` and `human_intervention` messages and the `links` shape is taken from the guide, not observed |
+| Questions the factory asks (spec open questions in `assume` / `ask` mode, decisions for stopped jobs), answered from the CLI or the dashboard's "Needs you" panel | Parsing and the store unit-tested; both modes, the answer-as-amendment path and the dashboard endpoints (token, Host, Origin, approve, cancel, answer) tested end to end with the scripted stub model. **Whether a real Spec Writer writes useful, parseable open questions is untested**; the panel's look is checked in a real browser only on sample data |
 | Ticket intake from the dashboard (`factory dashboard`: form, token/Host/Origin checks, queue, in-process worker) | Server logic tested over real HTTP (validation, refusals, serving limits, a ticket run to delivery with the stub model); the form itself **has not been opened in a browser** |
 | Status history (a row per report) and the dashboard trend | History rows tested with the stub model; the dashboard trend has **not been opened in a browser**. Cost is "unpriced" until prices are set |
 | Amending and cancelling a job mid-way (stage-boundary apply, spec revision, delta rebuild, void rounds, cap, cancel within a step) | Tested end to end with the scripted stub model (amend during build, after a review round, on a needs-human job; cancel while an agent works). **Whether a real model revises a spec and changes only the delta well is untested** |

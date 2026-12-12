@@ -48,6 +48,29 @@ queue:
 intake:
   repos: []
 
+# Reporting to Factory Floor, the buildathon's live screen (see README "Reporting to Factory Floor").
+# The server address and the team token are given on the day. Put them in the ENVIRONMENT, not in this file:
+#   FACTORY_REPORT_URL=http://SERVER:8787/v1/events      FACTORY_REPORT_TOKEN=ft_...
+# enabled: auto = report when both are set; false = never; true = on (complains if the address or token is missing).
+# dry_run: true sends nothing over the network: the messages are written to factory/floor-dryrun.jsonl so you can check them first.
+# `factory floor preview` shows exactly what would be sent. `done` is sent only by `factory finish` (or the dashboard button).
+report:
+  enabled: auto
+  url: ""                        # or FACTORY_REPORT_URL
+  token_env: FACTORY_REPORT_TOKEN
+  interval_seconds: 60           # heartbeat; the screen marks you STALLED after 3 minutes of silence (allowed: 10 to 60)
+  timeout_seconds: 5
+  max_per_minute: 20             # the server allows 30; extra non-critical messages are dropped
+  dry_run: false
+  stage_names:                   # optional: rename the eight stages for the screen. Add lines such as "    build: implement"
+
+# Questions the factory has for a human (see README "Questions the factory asks").
+#   assume: the job carries on with the safest default the Spec Writer stated; the question waits on the dashboard
+#           ("Needs you") and your answer, if it differs, is applied like an amendment at the next stage boundary.
+#   ask:    the job stops after the spec (stage needs-answer) until every open question is answered; nothing is built on a guess.
+questions:
+  mode: assume
+
 # Changing a request after the job started (see README "Changing a request mid-way").
 #   `factory amend <job> "<change>"` is applied at the next stage boundary: the spec is revised, only the delta is rebuilt and
 #   re-reviewed, the old approval is void and the rework budget starts again. After this many amendments the job refuses more

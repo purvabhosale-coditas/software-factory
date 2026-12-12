@@ -59,18 +59,19 @@ class Amendments:
         with self.lock:
             return self._load()["items"]
 
-    def add(self, text, max_items):
-        """Record an amendment. Refused when the job already used its `max_items` amendments."""
+    def add(self, text, max_items, kind="change"):
+        """Record an amendment. Refused when the job already used its `max_items` amendments.
+        kind "answer" (a person's answer to one of the factory's questions) is not a change of mind and does not use up that budget."""
         text = (text or "").strip()
         if not text:
             raise AmendError("an amendment needs text: say what should change")
         with self.lock:
             data = self._load()
-            if len(data["items"]) >= int(max_items):
+            if kind == "change" and sum(i.get("kind", "change") == "change" for i in data["items"]) >= int(max_items):
                 raise AmendError("this job already used its %d amendment(s) (amend.max_per_job in runtime.yaml). A change this large "
                                  "is better as a new request: cancel this job and submit the combined requirement" % int(max_items))
             item = {"n": len(data["items"]) + 1, "text": text, "at": _now(), "batch": None, "status": "pending",
-                    "applied_at": None, "note": ""}
+                    "applied_at": None, "note": "", "kind": kind}
             data["items"].append(item)
             self._save(data)
             return dict(item)

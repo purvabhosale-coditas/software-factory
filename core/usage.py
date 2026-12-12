@@ -47,13 +47,15 @@ def read(path):
 def summarize(records, prices):
     """prices: {alias: (input_per_million, output_per_million) or None}.
     -> calls, tokens, how many calls were estimated, cost in USD (None when no priced call exists) and whether it is complete."""
-    s = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "estimated_calls": 0, "cost_usd": 0.0, "cost_complete": True}
+    s = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "cache_read_tokens": 0, "estimated_calls": 0, "cost_usd": 0.0,
+         "cost_complete": True}
     priced_any = False
     for r in records:
         p, c = int(r.get("prompt_tokens") or 0), int(r.get("completion_tokens") or 0)
         s["calls"] += 1
         s["prompt_tokens"] += p
         s["completion_tokens"] += c
+        s["cache_read_tokens"] += int(r.get("cache_read_tokens") or 0)
         s["estimated_calls"] += 1 if r.get("estimated") else 0
         price = prices.get(r.get("alias"))
         if price is None:
@@ -73,7 +75,7 @@ def merge(a, b):
         return dict(b)
     if not b["calls"]:
         return dict(a)
-    out = {k: a[k] + b[k] for k in ("calls", "prompt_tokens", "completion_tokens", "estimated_calls")}
+    out = {k: a.get(k, 0) + b.get(k, 0) for k in ("calls", "prompt_tokens", "completion_tokens", "cache_read_tokens", "estimated_calls")}
     out["cost_complete"] = a["cost_complete"] and b["cost_complete"]
     if a["cost_usd"] is None and b["cost_usd"] is None:
         out["cost_usd"] = None

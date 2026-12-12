@@ -112,6 +112,8 @@ class ModelAdapter:
             raise ModelError("model returned an empty response", retryable=True)
         if reported:
             usage = {"prompt_tokens": reported[0], "completion_tokens": reported[1], "estimated": False}
+            if len(reported) > 2 and reported[2] > 0:  # prompt tokens the backend served from its cache (only when it says so)
+                usage["cache_read_tokens"] = reported[2]
         else:
             usage = {"prompt_tokens": (sum(len(m.get("content") or "") for m in messages) + 3) // 4,
                      "completion_tokens": (len(text) + 3) // 4, "estimated": True}
@@ -151,6 +153,9 @@ class ModelAdapter:
         u = data.get("usage") if isinstance(data, dict) else None
         if isinstance(u, dict) and isinstance(u.get("prompt_tokens"), int) and isinstance(u.get("completion_tokens"), int):
             reported = (u["prompt_tokens"], u["completion_tokens"])
+            cached = _cached_tokens(u)
+            if cached:
+                reported += (cached,)
         return content, reported
 
     def _command(self, messages):
@@ -166,6 +171,14 @@ class ModelAdapter:
         if proc.returncode != 0:
             raise ModelError("model command exited %s: %s" % (proc.returncode, proc.stderr[:300]), retryable=True)
         return proc.stdout
+
+
+def _cached_tokens(u):
+    """Prompt tokens served from the backend's cache, from whichever field the backend uses (0 if it reports none)."""
+    details = u.get("prompt_tokens_details")
+    candidates = [u.get("cache_read_input_tokens"), u.get("prompt_cache_hit_tokens"),
+                  details.get("cached_tokens") if isinstance(details, dict) else None]
+    return max([c for c in candidates if isinstance(c, int) and not isinstance(c, bool)] or [0])
 
 
 class ModelRegistry:
@@ -199,6 +212,11 @@ class ModelRegistry:
             return {"alias": None, "model": None}
         conf = (self.cfg.get("models") or {}).get(alias) or {}
         return {"alias": alias, "model": conf.get("model") or conf.get("command") or None}
+
+    def model_id(self, alias):
+        """The model name behind an alias, as configured (what Factory Floor shows). Falls back to the alias."""
+        conf = (self.cfg.get("models") or {}).get(alias) or {}
+        return str(conf.get("model") or conf.get("command") or alias or "unknown")
 
     def prices(self):
         """{alias: (USD per million input tokens, USD per million output tokens)}; None for a model with no price set."""

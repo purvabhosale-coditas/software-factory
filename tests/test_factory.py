@@ -24,7 +24,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from core import amendments, browser_check, delivery, filelock, gitops, miniyaml, status_report, testcounts, usage, validators  # noqa: E402
+from unittest import mock  # noqa: E402
+
+from core import amendments, browser_check, delivery, filelock, floor_report, gitops, miniyaml, questions, status_report, testcounts, usage, validators  # noqa: E402
 from core.agent_runner import fit_messages, parse_action  # noqa: E402
 from core.dashboard_server import DashboardServer, ticket_feature  # noqa: E402
 from core.execution import Sandbox, check_command, is_test_path  # noqa: E402
@@ -758,6 +760,7 @@ class Stub:
     def __init__(self):
         self.calls, self.tasks, self.fail_roles = [], [], set()
         self.hooks = {}  # role -> callable, run once on that role's next model call (used to change the request mid-run)
+        self.spec_questions = None  # text for the spec's '## Open questions' section (default: None)
         self.security_mode, self.approver_mode = "round1_changes", "approve"
         self.ui, self.plan = False, None  # ui: the spec says User-facing: yes; plan: browser-plan.json the Test Agent writes
         stub = self
@@ -804,7 +807,10 @@ class Stub:
         elif role == "spec_writer" and "REVISE" in task:
             s = [act(action="read_file", path="@job/spec-before-amendment-1.md"), put("@job/spec.md", spec_amended(task)), FIN]
         elif role == "spec_writer":
-            s = [act(action="read_file", path="@job/repository-profile.md"), put("@job/spec.md", SPEC_UI if self.ui else SPEC), FIN]
+            spec = SPEC_UI if self.ui else SPEC
+            if self.spec_questions:
+                spec = spec.replace("## Open questions\nNone\n", "## Open questions\n" + self.spec_questions)
+            s = [act(action="read_file", path="@job/repository-profile.md"), put("@job/spec.md", spec), FIN]
         elif role == "builder" and "AMENDMENT" in task:
             n = max(amendment_numbers(task) or [1])
             s = [act(action="read_file", path="calc.py"), put("calc.py", CALC_V1 + "\n\ndef amended():\n    return %d\n" % n),
@@ -821,7 +827,8 @@ class Stub:
             s = [act(action="read_file", path="calc.py"), put("calc.py", CALC_V1), put("@job/build.md", BUILD),
                  commit("add multiply"), FIN]
         elif role == "test_agent" and "WRITE mode" in task:
-            s = [put("tests/test_multiply.py", TEST_CODE), put("@job/test-agent.md", TA % "not yet executed against the implementation")]
+            s = [put("tests/test_multiply.py", TEST_CODE),
+                 put("@job/test-agent.md", coverage_report(task, "not yet executed against the implementation"))]
             if self.ui:
                 s.append(put("@job/browser-plan.json", json.dumps(self.plan)))
             s += [commit("add multiply tests"), FIN]
@@ -1044,6 +1051,16 @@ class TestAdapterUsage(unittest.TestCase):
         _, u = ModelAdapter("a", {"endpoint": url, "model": "m"}).chat_ex([{"role": "user", "content": "y" * 80}])
         self.assertEqual(u, {"prompt_tokens": 20, "completion_tokens": 10, "estimated": True})
 
+    def test_cache_read_tokens_are_taken_from_whichever_field_the_backend_uses(self):
+        for field, value in (("prompt_tokens_details", {"cached_tokens": 60}), ("cache_read_input_tokens", 60), ("prompt_cache_hit_tokens", 60)):
+            url = self.serve({"choices": [{"message": {"content": "hi"}}], "usage": {"prompt_tokens": 100, "completion_tokens": 7, field: value}})
+            _, u = ModelAdapter("a", {"endpoint": url, "model": "m"}).chat_ex([{"role": "user", "content": "hello"}])
+            self.assertEqual(u, {"prompt_tokens": 100, "completion_tokens": 7, "estimated": False, "cache_read_tokens": 60}, field)
+        url = self.serve({"choices": [{"message": {"content": "hi"}}], "usage": {"prompt_tokens": 100, "completion_tokens": 7,
+                                                                                    "prompt_tokens_details": {"cached_tokens": 0}}})
+        _, u = ModelAdapter("a", {"endpoint": url, "model": "m"}).chat_ex([{"role": "user", "content": "hello"}])
+        self.assertNotIn("cache_read_tokens", u)                               # said nothing was cached: nothing to report
+
     def test_command_provider_is_estimated_and_prices_come_from_config(self):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
@@ -1185,6 +1202,71 @@ class TestAmendments(unittest.TestCase):
         self.assertEqual(amendments.cancel_requested(path), {"reason": ""})
 
 
+def spec_with(open_questions):
+    return SPEC.replace("## Open questions\nNone\n", "## Open questions\n" + open_questions)
+
+
+class TestQuestions(unittest.TestCase):
+    def test_bullets_with_a_stated_default(self):
+        found = questions.parse_open_questions(spec_with(
+            "- Should totals be rounded to 2 decimals or kept exact? Default: kept exact.\n- Should multiply accept digit strings? Assuming no.\n"))
+        self.assertEqual([t for t, _ in found], ["Should totals be rounded to 2 decimals or kept exact? Default: kept exact.",
+                                                 "Should multiply accept digit strings? Assuming no."])
+        self.assertEqual([d for _, d in found], ["kept exact", "no"])
+
+    def test_none_and_empty_sections_ask_nothing(self):
+        for body in ("None\n", "None.\n", "N/A\n", "- None\n", "No open questions.\n", "\n", "- n/a\n"):
+            self.assertEqual(questions.parse_open_questions(spec_with(body)), [], body)
+        self.assertEqual(questions.parse_open_questions("## Goal\nx\n"), [])           # no such section at all
+        self.assertEqual(questions.parse_open_questions(""), [])
+
+    def test_other_list_styles_wrapped_lines_markup_and_duplicates(self):
+        found = questions.parse_open_questions(spec_with(
+            "1. First question?\n2) Second question, which\n   continues on the next line?\n* **Third** `question`?\n- first QUESTION?!\n"))
+        self.assertEqual([t for t, _ in found], ["First question?", "Second question, which continues on the next line?", "Third question?"])
+        plain = questions.parse_open_questions(spec_with("Is it per user or per account?\n\nShould it be logged?\n"))
+        self.assertEqual([t for t, _ in plain], ["Is it per user or per account?", "Should it be logged?"])
+
+    def test_default_is_the_last_stated_assumption_not_the_word_in_the_question(self):
+        self.assertIsNone(questions.default_of("Should dates default to UTC or local time?"))
+        self.assertEqual(questions.default_of("Should dates default to UTC? Default: local time."), "local time")
+        self.assertEqual(questions.default_of("Which currency? Safest default is EUR"), "EUR")
+
+    def test_at_most_ten_questions_each_capped(self):
+        found = questions.parse_open_questions(spec_with("".join("- Question number %d? %s\n" % (i, "x" * 900) for i in range(15))))
+        self.assertEqual(len(found), questions.MAX_QUESTIONS)
+        self.assertTrue(all(len(t) <= questions.MAX_TEXT for t, _ in found))
+
+    def test_store_asks_once_and_records_the_answer(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        store = questions.Questions(os.path.join(tmp, "jobs", "001-x", "questions.json"))
+        found = [("Round to 2 decimals?", "no"), ("Accept strings?", None)]
+        first = store.add_many(found, blocking=True)
+        self.assertEqual([q["id"] for q in first], ["Q-1", "Q-2"])
+        self.assertEqual(store.add_many([("ROUND to 2 decimals", None), ("A new one?", None)], blocking=True)[0]["id"], "Q-3")  # same text: not asked again
+        self.assertEqual(store.summary(), {"open": 3, "answered": 0})
+        self.assertEqual([q["id"] for q in store.open_blocking()], ["Q-1", "Q-2", "Q-3"])
+        done = store.resolve("Q-1", "yes, 2 decimals", amendment=4)
+        self.assertEqual((done["status"], done["answer"], done["amendment"]), ("answered", "yes, 2 decimals", 4))
+        self.assertEqual(store.resolve("Q-2")["status"], "kept_default")
+        self.assertEqual(store.resolve("Q-1", "changed my mind")["answer"], "yes, 2 decimals")   # an answered question stays answered
+        self.assertEqual(store.summary(), {"open": 1, "answered": 2})
+        with self.assertRaises(KeyError):
+            store.resolve("Q-9")
+
+    def test_answers_do_not_use_up_the_amendment_budget(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        am = amendments.Amendments(os.path.join(tmp, "amendments.json"))
+        am.add("Answer to open question Q-1 (x): yes", 1, kind="answer")
+        am.add("Answer to open question Q-2 (y): no", 1, kind="answer")
+        am.add("a real change", 1)                                                    # the one change allowed is still available
+        with self.assertRaises(amendments.AmendError):
+            am.add("a second real change", 1)
+        self.assertEqual([i["kind"] for i in am.items()], ["answer", "answer", "change"])
+
+
 class TestStatusHistory(unittest.TestCase):
     class Fake:
         def __init__(self, fdir):
@@ -1248,6 +1330,115 @@ class TestStatusHistory(unittest.TestCase):
         self.assertIn("no history yet", status_report.render_history([]))
 
 
+class FloorStub:
+    """A stand-in for the Factory Floor server: records every POST, answers with a configurable status code."""
+
+    def __init__(self):
+        self.requests, self.code = [], 202
+        stub = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                try:
+                    body = json.loads(raw)
+                except ValueError:
+                    body = None
+                stub.requests.append(({k.lower(): v for k, v in self.headers.items()}, self.path, body))
+                code = stub.code(body) if callable(stub.code) else stub.code
+                reply = {"stage": (body or {}).get("stage"), "status": (body or {}).get("status")} if code == 202 else \
+                    {"problems": ["stage 'x' is not in your stages"]}
+                data = json.dumps(reply).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = "http://127.0.0.1:%d/v1/events" % self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def bodies(self, kind=None):
+        return [b for _, _, b in self.requests if b and (kind is None or b.get("type") == kind)]
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class TestFloorSettings(unittest.TestCase):
+    URL = "http://floor.example:8787/v1/events"
+
+    def test_off_unless_both_address_and_token_exist(self):
+        self.assertEqual(floor_report.settings({}, env={})["mode"], "off")
+        self.assertEqual(floor_report.settings({}, env={"FACTORY_REPORT_URL": self.URL})["mode"], "off")
+        self.assertEqual(floor_report.settings({}, env={"FACTORY_REPORT_TOKEN": "t"})["mode"], "off")
+        cfg = floor_report.settings({}, env={"FACTORY_REPORT_URL": self.URL, "FACTORY_REPORT_TOKEN": "t"})
+        self.assertEqual((cfg["mode"], cfg["host"], cfg["error"]), ("live", "floor.example:8787", ""))
+        self.assertEqual(floor_report.settings({"report": {"url": self.URL}}, env={"FACTORY_REPORT_TOKEN": "t"})["mode"], "live")  # url may sit in the file
+        self.assertEqual(floor_report.settings({"report": {"enabled": False}}, env={"FACTORY_REPORT_URL": self.URL, "FACTORY_REPORT_TOKEN": "t"})["mode"], "off")
+
+    def test_the_token_is_never_read_from_the_config_file(self):
+        cfg = floor_report.settings({"report": {"token": "ft_secret", "url": self.URL}}, env={})
+        self.assertEqual((cfg["mode"], cfg["token"]), ("off", ""))
+
+    def test_dry_run_needs_no_address_or_token(self):
+        self.assertEqual(floor_report.settings({}, env={"FACTORY_REPORT_DRY_RUN": "1"})["mode"], "dry-run")
+        self.assertEqual(floor_report.settings({"report": {"dry_run": True}}, env={})["mode"], "dry-run")
+
+    def test_a_bad_setting_turns_reporting_off_with_a_reason_instead_of_raising(self):
+        for runtime, env, word in (({"report": {"url": "ftp://x/y"}}, {}, "http"),
+                                   ({"report": {"enabled": True}}, {}, "missing"),
+                                   ({"report": {"stage_names": {"build": "spec"}}}, {}, "different name"),
+                                   ({"report": {"stage_names": {"build": "x" * 31}}}, {}, "1 to 30"),
+                                   ({"report": {"interval_seconds": "soon"}}, {}, "")):
+            cfg = floor_report.settings(runtime, env=env)
+            self.assertEqual(cfg["mode"], "off", runtime)
+            self.assertIn(word, cfg["error"])
+            self.assertEqual(len(cfg["stages"]), 8)                            # still usable by `factory floor status`
+
+    def test_limits_are_clamped_and_stage_names_can_be_renamed(self):
+        cfg = floor_report.settings({"report": {"interval_seconds": 600, "max_per_minute": 99, "timeout_seconds": 99,
+                                                "stage_names": {"build": "implement", "test": ""}}}, env={})
+        self.assertEqual((cfg["interval_seconds"], cfg["max_per_minute"], cfg["timeout_seconds"]), (60, 28, 10.0))   # inside what the server accepts
+        self.assertIn("implement", cfg["stages"])
+        self.assertEqual(floor_report.settings({"report": {"interval_seconds": 1}}, env={})["interval_seconds"], 10)
+        self.assertEqual(floor_report.settings({"report": {"stage_names": "{}"}}, env={})["stages"], floor_report.CANONICAL)   # "{}" from the YAML loader
+
+    def test_default_stage_names_fit_the_servers_rules(self):
+        stages = floor_report.settings({}, env={})["stages"]
+        self.assertTrue(1 <= len(stages) <= 20 and all(1 <= len(s) <= 30 for s in stages) and len({s.lower() for s in stages}) == len(stages))
+        self.assertEqual(stages, ["discovery", "spec", "build", "test", "browser", "review", "approval", "deliver"])
+        self.assertEqual(miniyaml.load(os.path.join(ROOT, "config", "runtime.yaml"))["report"]["interval_seconds"], 60)
+        self.assertEqual(floor_report.settings(miniyaml.load(os.path.join(ROOT, "config", "runtime.yaml")), env={})["error"], "")   # the shipped file is valid
+
+    def test_repo_links_are_browsable_and_carry_no_credentials(self):
+        for raw, want in (("git@github.com:acme/widgets.git", "https://github.com/acme/widgets"),
+                          ("https://github.com/acme/widgets.git", "https://github.com/acme/widgets"),
+                          ("https://user:ghp_SECRET@github.com/acme/widgets.git", "https://github.com/acme/widgets"),
+                          ("http://git.local:3000/team/app/", "http://git.local:3000/team/app/"),
+                          ("C:/Users/me/repo", None), ("", None), (None, None), ("file:///srv/repo", None)):
+            self.assertEqual(floor_report.public_repo_url(raw), want, raw)
+        self.assertNotIn("SECRET", floor_report.public_repo_url("https://user:ghp_SECRET@github.com/acme/widgets.git"))
+
+    def test_interventions_are_a_checkable_log_and_the_baseline_excludes_rehearsals(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        write(os.path.join(tmp, "interventions.jsonl"), json.dumps({"ts": "2000-01-01T00:00:00+0000", "kind": "approve", "job": "001-old"}) + "\n")
+        self.assertEqual(floor_report.interventions_total(tmp), 1)
+        floor_report.set_baseline(tmp)                                          # the rehearsal is behind us
+        self.assertEqual(floor_report.interventions_total(tmp), 0)
+        floor_report.record_intervention(tmp, "amend", "002-x", "line one\nline two")
+        floor_report.record_intervention(tmp, "cancel", "002-x")
+        self.assertEqual(floor_report.interventions_total(tmp), 2)
+        rows = [json.loads(l) for l in read(os.path.join(tmp, "interventions.jsonl")).splitlines()]
+        self.assertEqual([r["kind"] for r in rows], ["approve", "amend", "cancel"])
+        self.assertEqual(rows[1]["detail"], "line one line two")
+
+
 # --------------------------------------------------------------------------- end-to-end
 class E2E(unittest.TestCase):
     @classmethod
@@ -1259,10 +1450,17 @@ class E2E(unittest.TestCase):
         cls.stub.close()
 
     def setUp(self):
+        # a developer's real Factory Floor address/token must never receive messages from the test suite
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for key in ("FACTORY_REPORT_URL", "FACTORY_REPORT_TOKEN", "FACTORY_REPORT_DRY_RUN"):
+            os.environ.pop(key, None)
         self.tmp = tempfile.mkdtemp()
         self.stub.calls.clear()
         self.stub.tasks.clear()
         self.stub.hooks.clear()
+        self.stub.spec_questions = None
         self.stub.fail_roles.clear()
         self.stub.security_mode, self.stub.approver_mode = "round1_changes", "approve"
         self.stub.ui, self.stub.plan = False, None
@@ -1879,13 +2077,16 @@ class E2E(unittest.TestCase):
         c.close()
         return r.status, data
 
-    def post_ticket(self, srv, payload, token=True, **headers):
+    def post_json(self, srv, path, payload, token=True, **headers):
         h = {"Content-Type": "application/json"}
         if token:
             h["X-Factory-Token"] = json.loads(self.call(srv, "GET", "/api/config")[1])["token"]
         h.update(headers)
-        status, data = self.call(srv, "POST", "/api/tickets", json.dumps(payload) if not isinstance(payload, bytes) else payload, h)
+        status, data = self.call(srv, "POST", path, json.dumps(payload) if not isinstance(payload, bytes) else payload, h)
         return status, json.loads(data)
+
+    def post_ticket(self, srv, payload, token=True, **headers):
+        return self.post_json(srv, "/api/tickets", payload, token, **headers)
 
     def test_ticket_form_queues_a_request_with_title_description_and_acceptance_notes(self):
         srv = self.start_dashboard()
@@ -1966,6 +2167,455 @@ class E2E(unittest.TestCase):
     def test_ticket_text_puts_the_title_first(self):
         self.assertEqual(ticket_feature(" Title ", "", ""), "Title")
         self.assertEqual(ticket_feature("T", "Body", "a\nb"), "T\n\nBody\n\nAcceptance notes from the ticket (the spec must cover each of these):\na\nb")
+
+    # -- questions for a human: the spec's open questions and jobs that need a decision, answered from the CLI or the dashboard
+    OPEN_QUESTIONS = ("- Should totals be rounded to 2 decimals or kept exact? Default: kept exact.\n"
+                      "- Should multiply accept strings of digits? Assuming no.\n")
+
+    def test_open_questions_do_not_stop_the_job_and_an_answer_changes_the_spec_without_using_the_amendment_budget(self):
+        self.stub.security_mode, self.stub.spec_questions = "none", self.OPEN_QUESTIONS
+
+        def answer_while_it_builds():
+            jid = self.current_job()
+            qs = self.f.open_questions()
+            self.assertEqual([(q["id"], q["blocking"], q["default"]) for q in qs], [("Q-1", False, "kept exact"), ("Q-2", False, "no")])
+            self.f.answer_question(jid, "Q-1", "Round to 2 decimals")        # differs from the default: becomes an amendment
+            self.f.answer_question(jid, "Q-2")                               # keep the stated assumption
+        self.stub.hooks["builder"] = answer_while_it_builds
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)   # not blocked by its own questions
+        jid = job["id"]
+        self.assertEqual((job["stage"], job["status"]), ("merged", "completed"), job["reason"])
+        self.assertEqual(job["questions"], {"open": 0, "answered": 2})
+        q1, q2 = self.f.questions(jid).items()
+        self.assertEqual((q1["status"], q1["amendment"], q2["status"], q2["answer"]), ("answered", 1, "kept_default", None))
+        item = self.f.amendments(jid).items()[0]
+        self.assertEqual((item["kind"], item["status"]), ("answer", "applied"))
+        self.assertIn("Answer to open question Q-1", item["text"])
+        self.assertIn("Amendment 1", read(self.job_file(jid, "spec.md")))     # the spec was revised with the answer
+        delta = [t for r, t in self.stub.tasks if r == "builder" and "AMENDMENT" in t]
+        self.assertIn("Round to 2 decimals", delta[0])                        # the builder was told the answer
+        self.assertEqual(self.f.open_questions(), [])
+        with self.assertRaises(FactoryError):                                  # nothing left to answer once delivered
+            self.f.answer_question(jid, "Q-1", "again")
+
+    def test_ask_mode_stops_after_the_spec_and_continues_when_the_last_question_is_answered(self):
+        self.f.runtime["questions"] = {"mode": "ask"}
+        self.stub.security_mode, self.stub.spec_questions = "none", self.OPEN_QUESTIONS
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        jid = job["id"]
+        self.assertEqual((job["stage"], job["status"]), ("needs-answer", "needs-human"), job["reason"])
+        self.assertIn("2 question(s) need an answer", job["reason"])
+        self.assertIn("factory answer %s Q-1" % jid, job["reason"])
+        self.assertNotIn("builder", self.stub.calls)                           # nothing was built on a guess
+        self.assertEqual(job["questions"]["open"], 2)
+        self.assertTrue(all(q["blocking"] for q in self.f.open_questions()))
+        self.assertEqual([d["job"] for d in self.f.pending_decisions()], [])  # shown as questions, not as a decision
+        again = self.f.resume(jid)[0]                                          # resuming does not ask them twice, nor skip them
+        self.assertEqual(again["stage"], "needs-answer")
+        self.assertEqual(len(self.f.questions(jid).items()), 2)
+        first = self.f.answer_question(jid, "Q-1", "Round to 2 decimals")
+        self.assertFalse(first["applied_now"] or first["needs_run"])           # one is still open: the job stays stopped
+        self.assertEqual(self.f.board.get(jid)["stage"], "needs-answer")
+        last = self.f.answer_question(jid, "Q-2")                              # the last answer continues it
+        self.assertTrue(last["applied_now"])
+        job = last["job"]
+        self.assertEqual((job["stage"], job["status"]), ("merged", "completed"), job["reason"])
+        self.assertTrue(os.path.exists(self.job_file(jid, "spec-before-amendment-1.md")))
+        self.assertEqual(self.f.amendments(jid).summary()["applied"], 1)       # both answers applied in a single revision
+        self.assertIn("multiply", read(os.path.join(self.repo, "calc.py")))
+
+    def test_a_bad_question_mode_is_rejected_before_any_work(self):
+        self.f.runtime["questions"] = {"mode": "sometimes"}
+        with self.assertRaises(FactoryError) as ctx:
+            self.f.create_job(self.repo, "x", VERIFY)
+        self.assertIn("questions.mode", str(ctx.exception))
+        self.assertEqual(self.stub.calls, [])
+
+    def test_decisions_list_the_actions_that_make_sense(self):
+        self.stub.security_mode, self.stub.approver_mode = "none", "escalate"
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        d = self.f.pending_decisions()
+        self.assertEqual([(x["job"], x["status"]) for x in d], [(job["id"], "needs-human")])
+        self.assertEqual(d[0]["actions"], ["approve", "rework", "resume", "amend", "cancel"])
+        self.assertIn("escalated", d[0]["reason"])
+        fresh = self.f.create_job(self.repo, "Another feature", VERIFY)
+        self.f.board.patch(fresh, lambda j: j.update(status="interrupted", stage="build"))   # no round yet: nothing to send back
+        by_job = {x["job"]: x["actions"] for x in self.f.pending_decisions()}
+        self.assertEqual(by_job[fresh], ["resume", "amend", "cancel"])
+
+    # -- the dashboard answers them
+    def test_dashboard_shows_questions_and_takes_answers_with_the_same_protections(self):
+        self.f.runtime["questions"] = {"mode": "ask"}
+        self.stub.security_mode, self.stub.spec_questions = "none", self.OPEN_QUESTIONS
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        jid = job["id"]
+        srv = self.start_dashboard()
+        status, data = self.call(srv, "GET", "/api/questions")
+        listing = json.loads(data)
+        self.assertEqual((status, listing["mode"], [q["id"] for q in listing["questions"]], listing["decisions"]), (200, "ask", ["Q-1", "Q-2"], []))
+        self.assertEqual(self.call(srv, "GET", "/api/questions", headers={"Host": "evil.example"})[0], 403)
+        body = {"job": jid, "id": "Q-2", "use_default": True}
+        answers = "/api/answers"
+        self.assertEqual(self.post_json(srv, answers, body, token=False)[0], 403)          # same token / origin / host rules as tickets
+        self.assertEqual(self.post_json(srv, answers, body, Origin="http://evil.example")[0], 403)
+        self.assertEqual(self.post_json(srv, answers, body, **{"Content-Type": "text/plain"})[0], 415)
+        for bad, word in (({"job": jid, "id": "Q-1"}, "write an answer"), ({"job": jid, "id": "q1", "answer": "x"}, "which question"),
+                          ({"job": jid, "id": "Q-9", "answer": "x"}, "no question"), ({"job": "999-none", "id": "Q-1", "answer": "x"}, "unknown")):
+            status, res = self.post_json(srv, answers, bad)
+            self.assertIn(status, (400, 409), bad)
+            self.assertIn(word, res["error"])
+        self.assertEqual(len(self.f.open_questions()), 2)                                  # none of those changed anything
+        status, res = self.post_json(srv, answers, body)
+        self.assertEqual((status, res["continuing"]), (200, False))                        # Q-1 is still open: stays stopped
+        status, res = self.post_json(srv, answers, {"job": jid, "id": "Q-1", "answer": "Round to 2 decimals"})
+        self.assertEqual((status, res["continuing"]), (200, True))                         # the last answer continues it, in the background
+        deadline = time.time() + 180
+        while time.time() < deadline and self.f.board.get(jid)["status"] != "completed":
+            time.sleep(0.5)
+        self.assertEqual(self.f.board.get(jid)["stage"], "merged", self.f.board.get(jid)["reason"])
+        status, res = self.post_json(srv, answers, {"job": jid, "id": "Q-1", "answer": "again"})
+        self.assertEqual(status, 409)                                                      # the job is finished: nothing left to answer
+
+    def test_dashboard_decisions_send_back_cancel_and_approve(self):
+        self.stub.security_mode, self.stub.approver_mode = "none", "escalate"
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        jid = job["id"]
+        srv = self.start_dashboard()
+        listing = json.loads(self.call(srv, "GET", "/api/questions")[1])
+        self.assertEqual([(d["job"], d["actions"][0]) for d in listing["decisions"]], [(jid, "approve")])
+        url = "/api/jobs/%s/" % jid
+        h = {"Content-Type": "application/json", "X-Factory-Token": json.loads(self.call(srv, "GET", "/api/config")[1])["token"]}
+        self.assertEqual(self.call(srv, "POST", url + "rework", json.dumps({"note": ""}), h)[0], 400)      # sending back needs instructions
+        self.assertEqual(self.call(srv, "POST", url + "amend", json.dumps({}), h)[0], 400)
+        self.assertEqual(self.call(srv, "POST", url + "approve", json.dumps({}), {"Content-Type": "application/json"})[0], 403)   # no token
+        self.assertEqual(self.call(srv, "POST", "/api/jobs/999-nothing/approve", json.dumps({}), h)[0], 404)
+        self.assertEqual(self.call(srv, "POST", url + "explode", json.dumps({}), h)[0], 404)             # not an action
+        status, data = self.call(srv, "POST", url + "approve", json.dumps({}), h)                         # approve: validated and delivered
+        self.assertEqual(status, 200, data)
+        deadline = time.time() + 120
+        while time.time() < deadline and self.f.board.get(jid)["status"] != "completed":
+            time.sleep(0.5)
+        self.assertEqual(self.f.board.get(jid)["stage"], "merged", self.f.board.get(jid)["reason"])
+        self.assertTrue(self.f.meta(jid)["human_approved"])                                              # recorded as a human decision
+        self.assertEqual(self.call(srv, "POST", url + "approve", json.dumps({}), h)[0], 409)             # already delivered
+        # cancel from the dashboard
+        other = self.f.create_job(self.repo, "Another feature", VERIFY)
+        self.f.board.patch(other, lambda j: j.update(status="interrupted", stage="build"))
+        status, data = self.call(srv, "POST", "/api/jobs/%s/cancel" % other, json.dumps({"note": "not needed"}), h)
+        self.assertEqual(status, 200, data)
+        self.assertEqual((self.f.board.get(other)["status"], "not needed" in self.f.board.get(other)["reason"]), ("cancelled", True))
+
+    # -- reporting to Factory Floor (stub server; the real one is given out on the day)
+    TOKEN = "TESTTOKEN-4f9c2b"
+
+    def floor_on(self, stub, **report):
+        patcher = mock.patch.dict(os.environ, {"FACTORY_REPORT_URL": stub.url, "FACTORY_REPORT_TOKEN": self.TOKEN})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.f.floor.stop)
+        self.f.runtime["report"] = dict(report)
+
+    def floor_stub(self):
+        stub = FloorStub()
+        self.addCleanup(stub.close)
+        return stub
+
+    def all_text_under(self, folder):
+        for root, _, files in os.walk(folder):
+            for name in files:
+                try:
+                    yield os.path.join(root, name), read(os.path.join(root, name))
+                except (OSError, UnicodeDecodeError):
+                    pass
+
+    def test_floor_gets_the_pipeline_then_heartbeats_and_events_with_the_runs_own_numbers(self):
+        stub = self.floor_stub()
+        self.floor_on(stub)
+        self.f.registry.cfg["models"]["m"].update(price_input_per_million=1.0, price_output_per_million=2.0)
+        self.stub.security_mode = "none"
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        self.assertEqual((job["stage"], job["status"]), ("merged", "completed"), job["reason"])
+        self.assertTrue(self.f.floor.drain(20))
+        stages = floor_report.settings(self.f.runtime)["stages"]
+        first = stub.bodies()[0]
+        self.assertEqual((first["type"], first["stages"]), ("pipeline", stages))          # the pipeline comes first, once
+        self.assertEqual(len(stub.bodies("pipeline")), 1)
+        for headers, path, body in stub.requests:
+            self.assertEqual(headers["authorization"], "Bearer " + self.TOKEN)
+            self.assertTrue(headers["content-type"].startswith("application/json"))
+            self.assertEqual(path, "/v1/events")
+            if "stage" in body:
+                self.assertIn(body["stage"].lower(), [s.lower() for s in stages])         # the server rejects any other stage
+            if "status" in body:
+                self.assertIn(body["status"], ("working", "blocked", "waiting_on_human", "done"))
+            self.assertLessEqual(len(body.get("now", "")), 200)
+            self.assertLess(len(json.dumps(body)), 32000)
+        beats = stub.bodies("heartbeat")
+        self.assertGreaterEqual(len(beats), 2)                                            # when the run started and when it stopped
+        last = beats[-1]
+        self.assertEqual((last["status"], last["now"]), ("waiting_on_human", "Waiting for the next ticket"))   # delivered, nothing left to do
+        self.assertEqual(last["progress"], {"done": 1, "total": 1})
+        self.assertGreaterEqual(last["tests"]["passed"], 1)
+        self.assertEqual(last["tests"]["failed"], 0)
+        self.assertEqual((last["human_interventions"], last["agents_active"]), (0, 0))
+        self.assertEqual([m["model"] for m in last["usage"]["by_model"]], ["stub-model"])   # the real model id, not our alias
+        entry = last["usage"]["by_model"][0]
+        self.assertEqual((last["usage"]["llm_calls"], entry["input_tokens"] > 0, entry["output_tokens"] > 0, entry["cost_usd"] > 0),
+                         (job["usage"]["calls"], True, True, True))
+        stage_changes = stub.bodies("stage_change")
+        self.assertTrue({"build", "review", "approval", "deliver"} <= {m["stage"] for m in stage_changes})   # told as it happened
+        self.assertTrue(any(m["status"] == "working" for m in stage_changes))
+        artifact = stub.bodies("artifact")
+        self.assertEqual(len(artifact), 1)
+        self.assertIn("Merged into main", artifact[0]["message"])
+        self.assertEqual(stub.bodies("done"), [])                                         # never automatic
+        self.assertLessEqual(len(stub.requests), 28)                                      # inside the 30 a minute allowance
+        # the token appears in no file the factory wrote, and the status file names only the host
+        for path, text in self.all_text_under(self.tmp):
+            if os.path.basename(path) != "sample-repo":
+                self.assertNotIn(self.TOKEN, text, path)
+        status = json.loads(read(os.path.join(self.f.fdir, "floor-status.json")))
+        self.assertEqual((status["mode"], status["last_http"], status["last_error"]), ("live", 202, ""))
+        self.assertEqual(status["host"], stub.url.split("/")[2])
+        self.assertNotIn("/v1/events", json.dumps(status))
+
+    def test_an_unreachable_or_refusing_floor_never_hurts_the_run(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            dead = s.getsockname()[1]
+        gone = FloorStub()
+        gone.url = "http://127.0.0.1:%d/v1/events" % dead      # nothing listens here
+        self.floor_on(gone)
+        self.stub.security_mode = "none"
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        self.assertEqual((job["stage"], job["status"]), ("merged", "completed"), job["reason"])
+        self.f.floor.drain(20)
+        status = json.loads(read(os.path.join(self.f.fdir, "floor-status.json")))
+        self.assertIn("cannot reach Factory Floor", status["last_error"])
+        gone.close()
+        self.assertTrue(self.f.floor.need_pipeline)                                       # it will say its stages again once it can
+
+    def test_floor_replies_are_understood_not_ignored(self):
+        stub = self.floor_stub()
+        self.floor_on(stub)
+        beat = {"type": "heartbeat", "stage": "build", "status": "working", "now": "x"}
+        stub.code = 401
+        self.assertEqual(self.f.floor._deliver(beat)[0], 401)
+        self.assertIn("token was rejected", self.f.floor.state["last_error"])
+        self.assertNotIn(self.TOKEN, json.dumps(self.f.floor.state))
+        stub.code = 400
+        self.f.floor.need_pipeline = False
+        self.assertEqual(self.f.floor._deliver(beat)[0], 400)
+        self.assertEqual(self.f.floor.state["problems"], ["stage 'x' is not in your stages"])  # what the server objected to is kept
+        self.assertIn("refused", self.f.floor.state["last_error"])
+        stub.code = 429
+        self.assertEqual(self.f.floor._deliver(beat)[0], 429)
+        before = len(stub.requests)
+        self.assertEqual(self.f.floor._deliver(beat)[2], "over the per-minute budget")      # backs off instead of hammering it
+        self.assertEqual(len(stub.requests), before)
+        stub.code = 202
+        self.f.floor.blocked_until = 0
+        self.assertEqual(self.f.floor._deliver(beat)[0], 202)
+        self.assertEqual((self.f.floor.state["last_error"], self.f.floor.state["problems"]), ("", []))
+
+    def test_at_most_the_budgeted_messages_a_minute_go_out(self):
+        stub = self.floor_stub()
+        self.floor_on(stub, max_per_minute=3)
+        beat = {"type": "heartbeat", "stage": "build", "status": "working", "now": "x"}
+        for _ in range(8):
+            self.f.floor._deliver(dict(beat))
+        self.assertEqual(len(stub.requests), 3)                                          # the pipeline counts too
+        self.assertEqual(self.f.floor.state["dropped"], 6)
+
+    def test_people_actions_are_counted_and_reported_but_keeping_the_default_is_not_one(self):
+        stub = self.floor_stub()
+        self.floor_on(stub)
+        self.stub.security_mode, self.stub.approver_mode = "none", "escalate"
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        jid = job["id"]
+        self.assertEqual(floor_report.interventions_total(self.f.fdir), 0)               # the request itself is not an intervention
+        self.f.questions(jid).add_many([("Round to 2 decimals?", "no"), ("Accept strings?", None)], blocking=False)
+        self.f.answer_question(jid, "Q-2", None, run=False)                              # keep the default: nobody changed anything
+        self.assertEqual(floor_report.interventions_total(self.f.fdir), 0)
+        self.f.answer_question(jid, "Q-1", "yes, 2 decimals", run=False)
+        self.f.amend_job(jid, "also log it", run=False)
+        self.f.cancel_job(jid, "enough")
+        self.assertEqual([json.loads(l)["kind"] for l in read(os.path.join(self.f.fdir, "interventions.jsonl")).splitlines()],
+                         ["answer", "amend", "cancel"])
+        self.f.report_now()
+        self.assertTrue(self.f.floor.drain(20))
+        events = stub.bodies("human_intervention")
+        self.assertEqual([e["human_interventions"] for e in events], [1, 2, 3])          # a running total, as the guide asks
+        self.assertIn("answer", events[0]["message"])
+        self.assertEqual(stub.bodies("heartbeat")[-1]["human_interventions"], 3)
+
+    def test_approving_and_sending_back_count_once_each(self):
+        self.stub.security_mode, self.stub.approver_mode = "none", "escalate"
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        self.f.approve_job(job["id"])
+        self.assertEqual([json.loads(l)["kind"] for l in read(os.path.join(self.f.fdir, "interventions.jsonl")).splitlines()], ["approve"])
+        with self.assertRaises(FactoryError):                                            # a refused action is not an intervention
+            self.f.approve_job(job["id"])
+        self.assertEqual(floor_report.interventions_total(self.f.fdir), 1)
+
+    def test_done_is_sent_only_by_a_person_and_only_when_nothing_is_open(self):
+        stub = self.floor_stub()
+        self.floor_on(stub)
+        self.stub.security_mode = "none"
+        with self.assertRaises(FactoryError) as ctx:
+            self.f.finish_factory()
+        self.assertIn("nothing has been delivered", str(ctx.exception))
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        self.f.floor.drain(20)
+        self.assertEqual(stub.bodies("done"), [])                                        # finishing the job did not report done
+        res = self.f.finish_factory()
+        self.assertTrue(res["sent"], res)
+        done = stub.bodies("done")[-1]
+        self.assertEqual(done["status"], "done")
+        self.assertTrue(done["message"].startswith("1 of 1 tasks delivered"), done["message"])
+        self.assertIn(done["stage"].lower(), [s.lower() for s in floor_report.settings(self.f.runtime)["stages"]])
+        self.assertTrue(os.path.exists(os.path.join(self.f.fdir, "finished.json")))
+        self.f.report_now()                                                              # later heartbeats say done, not working
+        self.f.floor.drain(20)
+        beat = stub.bodies("heartbeat")[-1]
+        self.assertEqual((beat["status"], beat["now"]), ("done", done["message"]))
+        # more work after finishing: the screen goes back to working, as the guide says, and the finished flag is cleared
+        other = self.f.create_job(self.repo, "Another feature", VERIFY)
+        self.f.report_now()
+        self.assertFalse(os.path.exists(os.path.join(self.f.fdir, "finished.json")))
+        with self.assertRaises(FactoryError) as ctx:                                     # an open job blocks a second done
+            self.f.finish_factory()
+        self.assertIn(other, str(ctx.exception))
+        self.assertTrue(self.f.finish_factory("forced finish", force=True)["sent"])      # unless the person insists
+
+    def test_a_done_that_was_not_accepted_does_not_mark_the_run_finished(self):
+        stub = self.floor_stub()
+        self.floor_on(stub)
+        self.stub.security_mode = "none"
+        self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        stub.code = 401
+        n = len(stub.requests)
+        res = self.f.finish_factory()
+        self.assertFalse(res["sent"])
+        self.assertIn("token was rejected", res["error"])
+        self.assertFalse(os.path.exists(os.path.join(self.f.fdir, "finished.json")))     # still unfinished: the person can fix it and retry
+        self.assertEqual(len([b for b in stub.bodies() if b["type"] == "done"]), 1)      # a refused token is not retried over and over
+        self.assertGreaterEqual(len(stub.requests), n + 1)
+
+    def test_finish_is_refused_when_reporting_is_not_configured(self):
+        res = self.f.finish_factory(force=True)
+        self.assertFalse(res["sent"])
+        self.assertIn("not configured", res["error"])
+
+    def test_dry_run_writes_the_messages_to_a_file_and_sends_nothing(self):
+        with mock.patch.dict(os.environ, {"FACTORY_REPORT_DRY_RUN": "1"}):
+            self.addCleanup(self.f.floor.stop)
+            self.stub.security_mode = "none"
+            job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+            self.assertEqual(job["stage"], "merged", job["reason"])
+            self.assertTrue(self.f.floor.drain(20))
+            rows = [json.loads(l)["message"] for l in read(os.path.join(self.f.fdir, "floor-dryrun.jsonl")).splitlines()]
+            self.assertEqual(rows[0]["type"], "pipeline")
+            self.assertTrue({"heartbeat", "stage_change", "artifact"} <= {r["type"] for r in rows})
+            self.assertTrue(self.f.finish_factory()["sent"])                             # the whole flow can be rehearsed
+            self.assertEqual(rows[0]["stages"][0], "discovery")
+            self.assertEqual(json.loads(read(os.path.join(self.f.fdir, "floor-status.json")))["mode"], "dry-run")
+
+    def test_preview_shows_what_would_be_sent_without_sending_or_leaking_the_token(self):
+        stub = self.floor_stub()
+        self.floor_on(stub)
+        first, second = self.f.floor.preview()
+        self.assertEqual((first["type"], second["type"]), ("pipeline", "heartbeat"))
+        self.assertEqual(stub.requests, [])
+        self.assertNotIn(self.TOKEN, json.dumps([first, second]))
+        self.assertEqual((second["status"], second["usage"]), ("waiting_on_human", {"llm_calls": 0, "by_model": []}))
+
+    def test_usage_totals_prefer_reported_tokens_add_cache_reads_and_price_only_when_known(self):
+        jid = self.f.create_job(self.repo, "Add a multiply function to calc", VERIFY)
+        path = self.f.jf(jid, "usage.jsonl")
+        ts = "2026-12-12T10:00:00+0000"
+        usage.record(path, ts=ts, alias="m", prompt_tokens=100, completion_tokens=10, estimated=False, cache_read_tokens=40)
+        usage.record(path, ts=ts, alias="m", prompt_tokens=50, completion_tokens=5, estimated=False)
+        usage.record(path, ts=ts, alias="m", prompt_tokens=9999, completion_tokens=999, estimated=True)   # an estimate beside real figures: left out
+        usage.record(path, ts=ts, alias="unlisted", prompt_tokens=400, completion_tokens=40, estimated=True)  # a backend that reports nothing: estimate
+        block = floor_report.usage_block(self.f)
+        self.assertEqual(block["llm_calls"], 4)                                          # every call is a call
+        by = {m["model"]: m for m in block["by_model"]}
+        self.assertEqual(by["stub-model"], {"model": "stub-model", "input_tokens": 150, "output_tokens": 15, "cache_read_tokens": 40})
+        self.assertEqual(by["unlisted"], {"model": "unlisted", "input_tokens": 400, "output_tokens": 40})   # no price: no cost_usd, never a guess
+        self.f.registry.cfg["models"]["m"].update(price_input_per_million=1.0, price_output_per_million=2.0)
+        priced = {m["model"]: m for m in floor_report.usage_block(self.f)["by_model"]}
+        self.assertEqual(priced["stub-model"]["cost_usd"], round(150 * 1 / 1e6 + 15 * 2 / 1e6, 4))
+        self.assertNotIn("cost_usd", priced["unlisted"])
+        self.assertEqual(floor_report.usage_block(self.f, since="2099-01-01T00:00:00+0000"), {"llm_calls": 0, "by_model": []})   # baseline
+
+    def test_totals_count_every_job_not_just_the_latest_fifty(self):
+        for i in range(52):
+            jid = self.f.create_job(self.repo, "Feature %d" % i, VERIFY)
+            usage.record(self.f.jf(jid, "usage.jsonl"), ts="2026-12-12T10:00:00+0000", alias="m", prompt_tokens=10, completion_tokens=1, estimated=False)
+        self.assertEqual(floor_report.usage_block(self.f)["by_model"][0]["input_tokens"], 520)
+        self.assertEqual(status_report.build(self.f)["cost"]["prompt_tokens"], 520)       # the local report agrees (it used to stop at 50 jobs)
+
+    def test_status_follows_the_board(self):
+        cfg = floor_report.settings({}, env={"FACTORY_REPORT_DRY_RUN": "1"})
+        self.assertEqual(floor_report.derive(self.f, cfg, [], "", None)[:3], ("discovery", "waiting_on_human", "Waiting for the next ticket"))
+        jid = self.f.create_job(self.repo, "Add a multiply function to calc", VERIFY)
+        self.f.submit_request(self.repo, "Queued one", VERIFY)
+
+        def state(**changes):
+            self.f.board.patch(jid, lambda j: j.update(changes))
+            return floor_report.derive(self.f, cfg, self.f.board.read()["jobs"], "", None)
+        stage, status, now, _ = state(status="needs-human", stage="needs-human", reason="approver escalated: look at this")
+        self.assertEqual((status, now.startswith("Waiting for a person on " + jid)), ("waiting_on_human", True))
+        self.assertEqual(state(status="needs-human", stage="needs-answer")[0], "spec")   # waiting for an answer is still "spec"
+        self.assertEqual(state(status="failed", stage="failed", reason="git exploded")[1], "blocked")
+        self.assertEqual(state(status="interrupted", stage="review")[1], "blocked")
+        write(self.f.jf(jid, ".lock"), str(os.getpid()))                                 # a live process holds the job
+        stage, status, now, _ = state(status="in_progress", stage="review", agents={"security": "running", "qa": "running", "code": "completed"})
+        self.assertEqual((stage, status), ("review", "working"))
+        self.assertEqual(now, "Reviewing the change: Add a multiply function to calc (qa, security)")
+        self.assertEqual(state(stage="implement")[0], "build")                           # build and test run side by side: one station
+        self.assertEqual(state(stage="test_execution")[0], "test")
+        os.remove(self.f.jf(jid, ".lock"))
+        stage, status, now, _ = state(status="completed", stage="merged", reason="")
+        self.assertEqual(status, "waiting_on_human")
+        self.assertIn("1 request(s) queued and no worker is running", now)
+        self.f.queue.cancel("q-001", "x")
+        done = floor_report.derive(self.f, cfg, self.f.board.read()["jobs"], "", {"message": "All shipped"})
+        self.assertEqual((done[1], done[2]), ("done", "All shipped"))
+
+    def test_the_dashboard_finish_button_needs_a_token_a_confirmation_and_no_open_work(self):
+        stub = self.floor_stub()
+        self.floor_on(stub)
+        self.stub.security_mode = "none"
+        srv = self.start_dashboard()
+        self.assertEqual(self.post_json(srv, "/api/finish", {"confirm": True}, token=False)[0], 403)
+        self.assertEqual(self.post_json(srv, "/api/finish", {})[0], 400)                 # no confirmation: nothing happens
+        status, res = self.post_json(srv, "/api/finish", {"confirm": True})
+        self.assertEqual(status, 409)
+        self.assertIn("nothing has been delivered", res["error"])
+        self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        status, res = self.post_json(srv, "/api/finish", {"confirm": True, "message": "Shipped"})
+        self.assertEqual((status, res["sent"], res["message"]), (200, True, "Shipped"))
+        self.assertEqual(stub.bodies("done")[-1]["message"], "Shipped")
+        status, data = self.call(srv, "GET", "/floor-status.json")                       # the dashboard can show whether reporting works
+        self.assertEqual(status, 200)
+        self.assertNotIn(self.TOKEN, data.decode())
+        self.assertEqual(json.loads(data)["finished"], "Shipped")
+
+    def test_a_dashboard_process_keeps_the_heartbeat_going_while_idle(self):
+        stub = self.floor_stub()
+        self.floor_on(stub, interval_seconds=10)
+        srv = DashboardServer(self.f, port=0, with_worker=False)
+        srv.start()
+        deadline = time.time() + 40
+        while time.time() < deadline and len(stub.bodies("heartbeat")) < 2:           # no job is running at all
+            time.sleep(0.5)
+        srv.stop()
+        beats = stub.bodies("heartbeat")
+        self.assertGreaterEqual(len(beats), 2)
+        self.assertTrue(all(b["status"] == "waiting_on_human" for b in beats))
+        self.assertEqual(beats[0]["now"], "Waiting for the next ticket")
 
     def test_refuses_non_git_dir_and_missing_model_config(self):
         with self.assertRaises(FactoryError):

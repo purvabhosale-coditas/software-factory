@@ -1,9 +1,15 @@
 """`factory dashboard`: serves factory/dashboard.html and takes new tickets from it.
 
-The plain dashboard is a static, read-only page. This server adds ONE write path: POST /api/tickets turns a form (title,
-description, acceptance notes, repository, optional verify command) into a queued request, exactly like `factory submit`.
+The plain dashboard is a static, read-only page. This server adds the writes a person needs to work with the factory, and
+nothing else:
+  * POST /api/tickets turns a form (title, description, acceptance notes, repository, optional verify command) into a queued
+    request, exactly like `factory submit`.
+  * GET /api/questions lists what the factory is asking a human (open spec questions, and jobs that need a decision);
+    POST /api/answers answers a spec question; POST /api/jobs/<id>/<approve|rework|resume|amend|cancel> answers a decision.
+    Each does exactly what the CLI command of the same name does (see README), and nothing the CLI cannot do.
 Unless started with --no-worker it also runs a worker thread, so a submitted ticket starts as soon as the concurrency limit
-allows, and the run is the normal pipeline (spec, build, tests, reviews, pull request).
+allows, and the run is the normal pipeline (spec, build, tests, reviews, pull request). An action that continues a job
+(approve, resume, an answer that unblocks it) runs on its own thread in this process.
 
 Safety, because a page that can start work is a page that can be abused:
   * it listens on 127.0.0.1 only; the Host header must match (blocks DNS-rebinding), and a cross-site Origin is refused;
@@ -26,8 +32,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import gitops
 
 MAX_BODY = 40000
+ACTION_WAIT = 2.0   # seconds an action may take before the page is told it carries on in the background
 LIMITS = {"title": 120, "description": 6000, "acceptance": 3000, "verify": 300}
-STATIC = {"dashboard.html", "board.json", "status.json", "status.md", "status-history.jsonl", "queue.json", "backlog.md"}
+STATIC = {"dashboard.html", "board.json", "status.json", "status.md", "status-history.jsonl", "queue.json", "backlog.md",
+          "floor-status.json"}
 TYPES = {".html": "text/html; charset=utf-8", ".json": "application/json", ".jsonl": "text/plain; charset=utf-8",
          ".md": "text/plain; charset=utf-8", ".txt": "text/plain; charset=utf-8", ".log": "text/plain; charset=utf-8"}
 
@@ -149,6 +157,13 @@ class DashboardServer:
                 if path == "/api/config":
                     return self._json(200, {"intake": True, "token": owner.token, "repos": known_repos(owner.f, owner.extra_repos),
                                             "worker": owner.with_worker, "limits": LIMITS})
+                if path == "/api/questions":
+                    try:
+                        payload = {"questions": owner.f.open_questions(), "decisions": owner.f.pending_decisions(),
+                                   "mode": owner.f.question_mode()}
+                    except Exception as e:  # noqa: BLE001
+                        return self._json(500, {"error": str(e)})
+                    return self._json(200, payload)
                 target = _static_target(owner.f, path)
                 if not target:
                     return self._json(404, {"error": "not found"})
@@ -162,15 +177,26 @@ class DashboardServer:
                 self._send(200, body, TYPES.get(os.path.splitext(target)[1].lower()) or mimetypes.guess_type(target)[0] or "text/plain")
 
             def do_POST(self):
-                if self.path.split("?")[0] != "/api/tickets":
+                path = self.path.split("?")[0]
+                job_action = re.fullmatch(r"/api/jobs/(\d{3,}-[a-z0-9-]+|q-\d+)/(approve|rework|resume|amend|cancel)", path)
+                if path == "/api/tickets":
+                    run = self._ticket
+                elif path == "/api/answers":
+                    run = self._answer
+                elif path == "/api/finish":
+                    run = self._finish
+                elif job_action:
+                    def run():
+                        return self._job_action(job_action.group(1), job_action.group(2))
+                else:
                     return self._json(404, {"error": "not found"})
                 try:
-                    self._ticket()
+                    run()
                 except TicketError as e:
                     self._json(e.status, {"error": str(e)})
                 except Exception as e:  # noqa: BLE001  a bad request must never take the server down
-                    owner.f.log("dashboard: ticket failed: %s" % e)
-                    self._json(500, {"error": "could not queue the ticket: %s" % e})
+                    owner.f.log("dashboard: %s failed: %s" % (path, e))
+                    self._json(500, {"error": "could not do that: %s" % e})
 
             def _body(self):
                 """Read the request body first (a refusal that leaves it unread can reset the connection before the client sees
@@ -190,7 +216,8 @@ class DashboardServer:
                     rest -= len(chunk)
                 return length, raw
 
-            def _ticket(self):
+            def _checked_json(self):
+                """Every write goes through here: Host, Origin, token and content type are checked before the body is looked at."""
                 length, raw = self._body()
                 if not self._host_ok():
                     raise TicketError("unexpected Host header", 403)
@@ -202,11 +229,99 @@ class DashboardServer:
                 if not (self.headers.get("Content-Type") or "").lower().startswith("application/json"):
                     raise TicketError("send application/json", 415)
                 if length <= 0 or length > MAX_BODY:
-                    raise TicketError("the ticket is empty or too large", 413)
+                    raise TicketError("the request is empty or too large", 413)
                 try:
                     data = json.loads(raw.decode("utf-8"))
                 except (ValueError, UnicodeDecodeError):
                     raise TicketError("the body is not valid JSON")
+                if not isinstance(data, dict):
+                    raise TicketError("send a JSON object")
+                return data
+
+            def _text(self, data, key, limit=2000):
+                value = data.get(key, "")
+                if value is None:
+                    value = ""
+                if not isinstance(value, str):
+                    raise TicketError("'%s' must be text" % key)
+                if len(value) > limit:
+                    raise TicketError("'%s' is too long (%d characters at most)" % (key, limit))
+                return value.strip()
+
+            def _answer(self):
+                data = self._checked_json()
+                job, qid, text = self._text(data, "job", 80), self._text(data, "id", 20), self._text(data, "answer")
+                keep = data.get("use_default") is True
+                if not re.fullmatch(r"Q-\d+", qid) or not job:
+                    raise TicketError("say which job and which question (Q-1, Q-2 ...)")
+                if not keep and not text:
+                    raise TicketError("write an answer, or choose to keep the default")
+                try:
+                    res = owner.f.answer_question(job, qid, None if keep else text, run=False)
+                    continuing = bool(res["needs_run"]) and owner._perform(lambda: owner.f.run_job(res["job"]["id"]), wait=False)
+                except TicketError:
+                    raise
+                except Exception as e:  # noqa: BLE001  FactoryError: unknown job, already answered, job finished ...
+                    raise TicketError(str(e), 409)
+                owner.f.log("dashboard: %s of %s %s" % (qid, job, "kept at the default" if keep else "answered"))
+                self._json(200, {"ok": True, "continuing": continuing,
+                                 "note": res["note"] or ("the job continues now" if continuing else "recorded")})
+
+            def _finish(self):
+                """Report `done` to Factory Floor. A deliberate act: the first `done` fixes the finish time."""
+                data = self._checked_json()
+                if data.get("confirm") is not True:
+                    raise TicketError("confirm that the run is finished", 400)
+                message = self._text(data, "message", 200)
+                try:
+                    res = owner.f.finish_factory(message, force=data.get("force") is True)
+                except Exception as e:  # noqa: BLE001  FactoryError: work is still open
+                    raise TicketError(str(e), 409)
+                owner.f.log("dashboard: finish %s" % ("sent" if res["sent"] else "not sent: " + str(res["error"])))
+                self._json(200 if res["sent"] else 502, {"sent": res["sent"], "message": res["message"], "http": res["http"],
+                                                         "error": res["error"] or None})
+
+            def _job_action(self, ident, action):
+                data = self._checked_json()
+                note = self._text(data, "note")
+                f = owner.f
+                job = f.board.get(ident)
+                if job is None and not ident.startswith("q-"):
+                    raise TicketError("unknown job '%s'" % ident, 404)
+                if action in ("rework", "amend") and not note:
+                    raise TicketError("write what should change", 400)
+                if action in ("approve", "rework", "resume"):
+                    if job is None:
+                        raise TicketError("%s is still waiting in the queue: only amend and cancel apply to it" % ident, 409)
+                    if job["status"] in ("completed", "cancelled"):
+                        raise TicketError("job %s is already %s" % (ident, job["status"]), 409)
+                try:
+                    if action == "cancel":
+                        res = f.cancel_job(ident, note)
+                        message, finished = res["note"] or "cancelled", True
+                    elif action == "amend":
+                        res = f.amend_job(ident, note, run=False)
+                        started = bool(res.get("needs_run")) and owner._perform(lambda: f.run_job(res["job"]["id"]), wait=False)
+                        finished = not started
+                        message = "recorded; the job continues and applies it first" if started else (res["note"] or "recorded")
+                    elif action == "approve":
+                        finished = owner._perform(lambda: f.approve_job(ident))
+                        message = "approved: validating and delivering" if not finished else "approved"
+                    elif action == "rework":
+                        finished = owner._perform(lambda: f.rework_job(ident, note))
+                        message = "sent back to the Builder"
+                    else:
+                        finished = owner._perform(lambda: f.resume(ident))
+                        message = "resumed"
+                except TicketError:
+                    raise
+                except Exception as e:  # noqa: BLE001  FactoryError and friends carry a plain-words reason
+                    raise TicketError(str(e), 409)
+                f.log("dashboard: %s %s" % (action, ident))
+                self._json(200, {"ok": True, "message": message, "finished": finished})
+
+            def _ticket(self):
+                data = self._checked_json()
                 feature, repo, verify = clean_ticket(data)
                 try:
                     entry, position = owner.f.submit_request(repo, feature, verify or None)
@@ -223,6 +338,27 @@ class DashboardServer:
     def port(self):
         return self.httpd.server_address[1]
 
+    def _perform(self, fn, wait=True):
+        """Run something that may take minutes (it continues a job) on its own thread. With `wait`, a failure in the first
+        ACTION_WAIT seconds (a refusal, a missing prerequisite) is raised as a TicketError so the page can say why; otherwise
+        the work carries on in the background. -> True if it finished (wait) or was started (no wait)."""
+        box = {}
+
+        def go():
+            try:
+                box["result"] = fn()
+            except Exception as e:  # noqa: BLE001
+                box["error"] = e
+                self.f.log("dashboard: background action failed: %s" % e)
+        t = threading.Thread(target=go, name="dashboard-action", daemon=True)
+        t.start()
+        if not wait:
+            return True
+        t.join(ACTION_WAIT)
+        if "error" in box:
+            raise TicketError(str(box["error"]), 409)
+        return "result" in box
+
     def _work(self):
         """Run queued tickets for as long as the server lives; an unexpected error is logged and the loop carries on."""
         self.f.recover()
@@ -235,6 +371,8 @@ class DashboardServer:
 
     def start(self):
         threading.Thread(target=self.httpd.serve_forever, name="dashboard-http", daemon=True).start()
+        self.f._heartbeat_start()   # this process stays up: Factory Floor gets a heartbeat every minute, idle or not
+        self._reporting = True
         if self.with_worker:
             self._worker = threading.Thread(target=self._work, name="dashboard-worker", daemon=True)
             self._worker.start()
@@ -243,6 +381,9 @@ class DashboardServer:
         self._stop.set()
         self.httpd.shutdown()
         self.httpd.server_close()
+        if getattr(self, "_reporting", False):
+            self._reporting = False
+            self.f._heartbeat_stop()
 
     def serve_forever(self):
         self.start()

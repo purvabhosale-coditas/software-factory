@@ -30,7 +30,7 @@ from .filelock import FileLock
 STATION = {"queued": "discovery", "discovery": "discovery", "spec": "spec", "amending": "amending", "implement": "build",
            "rework": "build", "test_execution": "test", "browser_check": "browser", "review": "review", "approval": "approval",
            "merging": "deliver", "opening-pr": "deliver", "merged": "done", "pr-opened": "done",
-           "needs-human": "needs human", "failed": "failed", "cancelled": "cancelled"}
+           "needs-human": "needs human", "needs-answer": "needs answer", "failed": "failed", "cancelled": "cancelled"}
 DEFAULTS = {"enabled": True, "interval_seconds": 60, "stall_minutes": 15, "team": "", "history_rows": 1440}
 
 
@@ -147,12 +147,13 @@ def build(f, now=None):
     # commits and cost over every job this factory has run
     commits, cost = 0, usage.summarize([], {})
     prices = f.registry.prices()
-    for j in jobs[-50:]:
+    for j in jobs:  # cost covers every job since the start, so the total never drops as jobs pile up
+        cost = usage.merge(cost, usage.summarize(usage.read(f.jf(j["id"], "usage.jsonl")), prices))
+    for j in jobs[-50:]:  # commits need git per job: the newest 50 is plenty for "so far"
         try:
             commits += _job_commits(f, f.meta(j["id"]))
         except Exception:  # a job folder removed by hand must not stop the report
             pass
-        cost = usage.merge(cost, usage.summarize(usage.read(f.jf(j["id"], "usage.jsonl")), prices))
 
     # stuck on
     stuck = []

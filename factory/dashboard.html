@@ -56,6 +56,18 @@
   #new-ticket { display:none; border:0; border-radius:6px; padding:6px 12px; background:var(--accent); color:#fff; font:inherit; font-size:13px; font-weight:600; cursor:pointer; }
   #queue { margin:12px 24px 0; padding:8px 16px; background:#fff; border:1px solid var(--line); border-radius:8px; display:none; font-size:12px; color:var(--mute); }
   #queue b { color:var(--ink); } #queue .q { padding:2px 0; }
+  #finish-run { display:none; border:1px solid var(--pass); border-radius:6px; padding:6px 12px; background:#fff; color:var(--pass); font:inherit; font-size:13px; font-weight:600; cursor:pointer; }
+  #report-floor { color:var(--mute); font-size:12px; align-self:center; } #report-floor.bad { color:var(--changes); font-weight:600; } #report-floor.ok { color:var(--pass); }
+  #needs { margin:12px 24px 0; display:none; flex-direction:column; gap:10px; }
+  #needs h2 { margin:0; font-size:13px; color:var(--human); } #needs .hint { color:var(--mute); font-size:12px; margin-top:-6px; }
+  .ask { background:#fff6ef; border:1px solid var(--human); border-radius:8px; padding:10px 14px; display:flex; flex-direction:column; gap:6px; }
+  .ask .who { font-weight:600; font-size:13px; } .ask .who small { font-weight:400; color:var(--mute); }
+  .ask .what { font-size:13px; white-space:pre-wrap; } .ask .def { font-size:12px; color:var(--mute); } .ask .why { font-size:12px; color:var(--human); }
+  .ask textarea { font:inherit; font-size:13px; padding:6px 8px; border:1px solid var(--line); border-radius:6px; min-height:44px; resize:vertical; }
+  .ask .row2 { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .ask button { border:1px solid var(--accent); background:#fff; color:var(--accent); border-radius:6px; padding:5px 12px; font:inherit; font-size:12px; font-weight:600; cursor:pointer; }
+  .ask button.main { background:var(--accent); color:#fff; } .ask button.danger { border-color:var(--changes); color:var(--changes); }
+  .ask button:disabled { opacity:.5; cursor:default; } .ask .msg { font-size:12px; } .ask .msg.err { color:var(--changes); } .ask .msg.ok { color:var(--pass); }
   #ticket { width:min(620px,94vw); height:auto; }
   #ticket form { padding:14px 18px 18px; display:flex; flex-direction:column; gap:10px; }
   #ticket label { font-size:12px; font-weight:600; display:flex; flex-direction:column; gap:3px; }
@@ -80,9 +92,10 @@
 </style>
 </head>
 <body>
-<header><h1>Software factory</h1><button id="new-ticket" type="button">+ New ticket</button><span id="status">loading…</span></header>
-<div class="flow">discovery → spec → build ∥ test → test run → review (security · qa · code · ux · ui) → approval → pull request (or merge) &nbsp;|&nbsp; escalations wait in <b style="color:var(--human)">needs human</b>. Read-only view of board.json.</div>
-<div id="report"><pre id="report-text"></pre><div class="side" id="report-side"></div><div class="trend" id="report-trend"></div></div>
+<header><h1>Software factory</h1><button id="new-ticket" type="button">+ New ticket</button><button id="finish-run" type="button" title="Tell Factory Floor the run is finished">Finish run</button><span id="status">loading…</span></header>
+<div class="flow">discovery → spec → build ∥ test → test run → review (security · qa · code · ux · ui) → approval → pull request (or merge) &nbsp;|&nbsp; escalations wait in <b style="color:var(--human)">needs human</b>. <span id="mode">Read-only view of board.json.</span></div>
+<div id="report"><pre id="report-text"></pre><div class="side" id="report-side"></div><div id="report-floor"></div><div class="trend" id="report-trend"></div></div>
+<section id="needs" aria-live="polite"></section>
 <div id="queue"></div>
 <div id="banner"></div>
 <main class="board" id="board"></main>
@@ -276,6 +289,106 @@ async function initIntake() {
   const sel = document.getElementById("t-repo");
   sel.replaceChildren(...(intake.repos.length ? intake.repos : ["(none known yet: type a path below)"]).map(p => Object.assign(el("option", null, p), {value: intake.repos.length ? p : ""})));
   document.getElementById("new-ticket").style.display = "inline-block";
+  document.getElementById("finish-run").style.display = "inline-block";
+  document.getElementById("mode").textContent = "Served by factory dashboard: you can send tickets, answer questions and act on stopped jobs here.";
+  pollNeeds();
+}
+
+// "Needs you": everything the factory is asking a human. Spec questions (answer, or keep the stated default) and jobs that stopped
+// and need a decision (approve, send back with a note, resume, amend, cancel). Each button does what the CLI command of the same name does.
+const drafts = {};   // what you have typed into an answer box; kept when the panel refreshes
+let needsSig = "";
+async function send(url, body) {
+  try {
+    const r = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json", "X-Factory-Token": intake.token}, body: JSON.stringify(body)});
+    const data = await r.json();
+    return r.ok ? {ok: true, data} : {ok: false, error: data.error || ("HTTP " + r.status)};
+  } catch (e) { return {ok: false, error: e.message}; }
+}
+function askButton(label, cls, onclick) { const b = el("button", cls, label); b.type = "button"; b.onclick = onclick; return b; }
+function askCard(title, sub, children) { const c = el("div", "ask"), w = el("div", "who", title); if (sub) w.append(" ", el("small", null, sub)); c.append(w, ...children); return c; }
+function answerBox(key, placeholder) {
+  const t = el("textarea"); t.placeholder = placeholder; t.value = drafts[key] || ""; t.setAttribute("aria-label", placeholder);
+  t.oninput = () => { drafts[key] = t.value; }; return t;
+}
+function wire(card, msg, key, call) {   // run a call, show its outcome on the card, refresh the panel
+  return async () => {
+    card.querySelectorAll("button").forEach(b => { b.disabled = true; });
+    msg.className = "msg"; msg.textContent = "Working…";
+    const res = await call();
+    if (res.ok) { delete drafts[key]; msg.className = "msg ok"; msg.textContent = res.data.message || res.data.note || "Done."; needsSig = ""; setTimeout(() => { pollNeeds(); poll(); }, 700); }
+    else { msg.className = "msg err"; msg.textContent = res.error; card.querySelectorAll("button").forEach(b => { b.disabled = false; }); }
+  };
+}
+const ACTION_LABEL = {approve: "Approve and deliver", rework: "Send back with note", resume: "Resume", amend: "Amend with note", cancel: "Cancel job"};
+const NEEDS_NOTE = ["rework", "amend"];
+function questionCard(q) {
+  const key = q.job + "/" + q.id, msg = el("div", "msg"), box = answerBox(key, "Your answer (what the spec should say)");
+  const card = askCard(q.job + " · " + q.id, (q.blocking ? "blocks the build until answered" : "the job carries on meanwhile") + " · " + q.feature.split("\n")[0].slice(0, 70),
+    [el("div", "what", q.text), q.default ? el("div", "def", "Assumed meanwhile: " + q.default) : el("div", "def", "The spec states its own assumption."), box]);
+  const keep = askButton("Keep the default", "", wire(card, msg, key, () => send("api/answers", {job: q.job, id: q.id, use_default: true})));
+  const go = askButton("Send answer", "main", wire(card, msg, key, () => box.value.trim() ? send("api/answers", {job: q.job, id: q.id, answer: box.value}) : Promise.resolve({ok: false, error: "Write an answer, or keep the default."})));
+  const row = el("div", "row2"); row.append(go, keep, msg); card.append(row);
+  return card;
+}
+function decisionCard(d) {
+  const key = d.job + "/decision", msg = el("div", "msg"), box = answerBox(key, "Note: instructions for the Builder, or the change to make (needed for Send back and Amend)");
+  const card = askCard(d.job + " · " + d.stage, d.feature.split("\n")[0].slice(0, 80), [el("div", "why", d.reason), box]);
+  const row = el("div", "row2");
+  d.actions.forEach(a => {
+    row.append(askButton(ACTION_LABEL[a], a === "approve" ? "main" : a === "cancel" ? "danger" : "", wire(card, msg, key, async () => {
+      const note = box.value.trim();
+      if (NEEDS_NOTE.includes(a) && !note) return {ok: false, error: "Write the note first: " + ACTION_LABEL[a].toLowerCase() + " needs one."};
+      if (a === "approve" && !confirm("Approve " + d.job + "? It will be validated and delivered (a pull request, or a merge, as configured).")) return {ok: false, error: "Not approved."};
+      if (a === "cancel" && !confirm("Cancel " + d.job + "? Its branch and evidence are kept; it cannot be resumed.")) return {ok: false, error: "Not cancelled."};
+      return send("api/jobs/" + d.job + "/" + a, {note});
+    })));
+  });
+  row.append(msg); card.append(row);
+  if (/^https?:\/\//.test(d.pr_url || "")) { const a = el("a", "", "Pull request ↗"); a.href = d.pr_url; a.target = "_blank"; a.rel = "noopener noreferrer"; card.append(a); }
+  return card;
+}
+// Reporting to Factory Floor (factory/floor-status.json, written by the reporter; it never contains the token).
+async function pollFloor() {
+  const box = document.getElementById("report-floor");
+  try {
+    const r = await fetch("floor-status.json?t=" + Date.now(), {cache: "no-store"});
+    if (!r.ok) throw new Error("none");
+    const s = await r.json();
+    const ago = s.last_ok ? Math.max(0, Math.round((Date.now() - Date.parse(s.last_ok)) / 1000)) : null;
+    const late = ago !== null && ago > 3 * (s.interval_seconds || 60);
+    if (s.mode === "off") { box.className = ""; box.textContent = "Factory Floor: not reporting" + (s.config_error ? " (" + s.config_error + ")" : " (set FACTORY_REPORT_URL and FACTORY_REPORT_TOKEN)"); }
+    else if (s.last_error || late || ago === null) { box.className = "bad"; box.textContent = "Factory Floor: " + (s.last_error || (ago === null ? "nothing accepted yet" : "no message accepted for " + ago + " s: you will show as STALLED")); }
+    else { box.className = "ok"; box.textContent = "Factory Floor: reporting" + (s.mode === "dry-run" ? " (dry run: nothing is sent)" : "") + " · last accepted " + ago + " s ago · " + s.interventions + " human intervention(s)" + (s.finished ? " · FINISHED: " + s.finished : ""); }
+  } catch (e) { box.textContent = ""; }
+}
+document.getElementById("finish-run").onclick = async () => {
+  if (!confirm("Tell Factory Floor this run is FINISHED?\n\nYour finish time is fixed by the FIRST done you send. Only do this when the work is complete.")) return;
+  const res = await send("api/finish", {confirm: true});
+  if (res.ok) { alert("Done was accepted: " + res.data.message); pollFloor(); return; }
+  if (/not finished:/.test(res.error) && confirm(res.error + "\n\nSend done anyway?")) {
+    const forced = await send("api/finish", {confirm: true, force: true});
+    alert(forced.ok ? "Done was accepted: " + forced.data.message : "Not accepted: " + forced.error);
+    pollFloor(); return;
+  }
+  alert("Not sent: " + res.error);
+};
+
+async function pollNeeds() {
+  if (!intake) return;
+  const box = document.getElementById("needs");
+  let data;
+  try { const r = await fetch("api/questions", {cache: "no-store"}); if (!r.ok) throw new Error("x"); data = await r.json(); } catch (e) { return; }
+  const total = data.questions.length + data.decisions.length;
+  document.title = (total ? "(" + total + ") " : "") + "Software factory";
+  const sig = JSON.stringify([data.questions.map(q => [q.job, q.id]), data.decisions.map(d => [d.job, d.status, d.stage, d.reason, d.actions])]);
+  if (sig === needsSig) return;   // nothing new: leave the cards (and what you are typing) alone
+  needsSig = sig;
+  if (!total) { box.style.display = "none"; box.replaceChildren(); return; }
+  box.replaceChildren(el("h2", null, "Needs you (" + total + ")"),
+    el("div", "hint", data.mode === "ask" ? "Questions block the build until you answer them." : "A job carries on with the spec's stated assumption while its question is open; your answer changes it at the next stage boundary."),
+    ...data.questions.map(questionCard), ...data.decisions.map(decisionCard));
+  box.style.display = "flex";
 }
 document.getElementById("new-ticket").onclick = () => {
   const msg = document.getElementById("ticket-msg"); msg.textContent = ""; msg.className = "";
@@ -315,8 +428,9 @@ async function pollQueue() {
   } catch (e) { box.style.display = "none"; }
 }
 
-poll(); pollReport(); pollTrend(); pollQueue(); initIntake();
-setInterval(poll, 3000); setInterval(pollReport, 3000); setInterval(pollTrend, 15000); setInterval(pollQueue, 4000);
+poll(); pollReport(); pollTrend(); pollQueue(); pollFloor(); initIntake();
+setInterval(pollFloor, 5000);
+setInterval(poll, 3000); setInterval(pollReport, 3000); setInterval(pollTrend, 15000); setInterval(pollQueue, 4000); setInterval(pollNeeds, 4000);
 </script>
 </body>
 </html>
