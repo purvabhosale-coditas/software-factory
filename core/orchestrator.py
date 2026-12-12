@@ -13,7 +13,7 @@ import subprocess
 import threading
 import time
 
-from . import browser_check, delivery, gitops, miniyaml, status_report, testcounts, usage, validators
+from . import amendments, browser_check, delivery, gitops, miniyaml, status_report, testcounts, usage, validators
 from .agent_runner import run_agent
 from .filelock import FileLock, pid_alive
 from .jobqueue import JobQueue, QueueFull
@@ -32,11 +32,19 @@ DEFAULTS = {"max_review_rounds": 2, "max_human_reworks": 2, "command_timeout_sec
             "max_observation_chars": 6000, "allow_dependency_install": False, "agent_attempts": 2,
             "max_steps": {"default": 40, "builder": 80, "test_agent": 60}, "verify_kinds": ["test", "typecheck", "lint", "build"],
             "baseline_validation": True, "link_dependencies": True,
-            "queue": {"max_concurrent": 1, "max_queued": 20}}
+            "queue": {"max_concurrent": 1, "max_queued": 20}, "amend": {"max_per_job": 2}}
 
 
 class FactoryError(Exception):
     pass
+
+
+class Cancelled(Exception):
+    """A human cancelled the job (factory cancel)."""
+
+
+class _Amended(Exception):
+    """Internal: amendments were applied at a stage boundary; the pipeline restarts from its (idempotent) first step."""
 
 
 class Escalate(Exception):
@@ -182,6 +190,12 @@ class Factory:
         pid = _read_text(self.jf(jid, ".lock")).strip()
         return pid.isdigit() and pid_alive(int(pid))
 
+    def amendments(self, jid):
+        return amendments.Amendments(self.jf(jid, "amendments.json"))
+
+    def cancel_requested(self, jid):
+        return amendments.cancel_requested(self.jf(jid, "cancel.json"))
+
     def _agent_status(self, jid, role, status):
         self.board.patch(jid, lambda j: j["agents"].__setitem__(role, status))
 
@@ -228,7 +242,8 @@ class Factory:
                 "round_limit": meta["round_limit"], "agents": {r: "pending" for r in ROLES},
                 "reviews": {k: "pending" for k in REVIEW_KEYS}, "history": [], "test_execution": "pending", "browser_check": "pending",
                 "models": {r: self.registry.describe(r) for r in ROLES}, "decision": "pending", "reason": "",
-                "usage": usage.summarize([], {}), "warnings": [], "created_at": meta["created_at"], "updated_at": meta["created_at"]})
+                "usage": usage.summarize([], {}), "amendments": {"applied": 0, "pending": 0, "not_applied": 0},
+                "warnings": [], "created_at": meta["created_at"], "updated_at": meta["created_at"]})
         if backlog_item:
             self._backlog_tag(backlog_item, jid)
         self.log("created job %s on branch factory/%s (base %s)" % (jid, jid, branch))
@@ -305,9 +320,14 @@ class Factory:
                              prompt_tokens=u["prompt_tokens"], completion_tokens=u["completion_tokens"], estimated=u["estimated"])
             try:
                 res = run_agent(role, adapter, sandbox, self._system_prompt(role), t, outputs, max_steps, post_check,
-                                log_path=self.jf(jid, "logs", "%s.log" % (label or role)), on_usage=on_usage)
+                                log_path=self.jf(jid, "logs", "%s.log" % (label or role)), on_usage=on_usage,
+                                should_stop=lambda: self.cancel_requested(jid) is not None)
             finally:
                 self._set(jid, usage=usage.summarize(usage.read(self.jf(jid, "usage.jsonl")), self.registry.prices()))
+            if res.cancelled:
+                self._agent_status(jid, role, "pending")
+                why = (self.cancel_requested(jid) or {}).get("reason") or "by a human"
+                raise Cancelled("%s (stopped while %s was working)" % (why, label or role))
             if res.ok:
                 self._agent_status(jid, role, "completed")
                 return res
@@ -318,9 +338,10 @@ class Factory:
 
     def _header(self, jid, extra=""):
         m = self.meta(jid)
-        return ("Job: %s\nFeature request: %s\nBase branch: %s (commit %s)\nFeature branch: factory/%s\n"
+        return ("Job: %s\nFeature request: %s\n%sBase branch: %s (commit %s)\nFeature branch: factory/%s\n"
                 "Your workspace is a checkout of the target repository; use relative paths for it and `@job/` for job files.\n%s"
-                % (jid, m["feature"], m["base_branch"], m["base_commit"][:10], jid, extra))
+                % (jid, m["feature"], amendments.render_for_agents(self.amendments(jid).in_force()), m["base_branch"],
+                   m["base_commit"][:10], jid, extra))
 
     def _evidence_count(self, jid, agent=None):
         n = 0
@@ -433,7 +454,10 @@ class Factory:
                 and not self._testagent_errors(jid, user_facing_of(_read_text(self.jf(jid, "spec.md"))))
                 and gitops.commits_ahead(self._ensure_ws(jid, "tests"), meta["base_commit"]) > 0)
 
-    def _do_implement(self, jid):
+    def _do_implement(self, jid, delta=None):
+        """Build and write tests in parallel, then merge the tests into the feature branch.
+        delta: None for the first implementation; for an amendment, {"n", "build_head", "tests_head", "build_md", "report"}, the
+        state before the amendment, so the agents redo only what changed and "nothing changed" is judged against that state."""
         meta = self.meta(jid)
         build, tests = self._ensure_ws(jid, "build"), self._ensure_ws(jid, "tests")
         base_tests = self._base_test_files(jid)
@@ -441,15 +465,25 @@ class Factory:
 
         def builder():
             def check():
-                return self._git_clean_check(build) + (
-                    [] if gitops.commits_ahead(build, meta["base_commit"]) > 0 else ["no commits on the feature branch yet"])
-            try:
-                self._run_agent(jid, "builder", self._header(jid, (
-                    "Task: implement @job/spec.md on this branch, test against its acceptance criteria, commit, and write @job/build.md.\n"
+                errs = self._git_clean_check(build)
+                if delta is None:
+                    return errs + ([] if gitops.commits_ahead(build, meta["base_commit"]) > 0 else ["no commits on the feature branch yet"])
+                if gitops.head(build) == delta["build_head"] and _read_text(self.jf(jid, "build.md")) == delta["build_md"]:
+                    errs.append("nothing changed: commit the change the amendment requires, or explain in build.md why none is needed")
+                return errs
+            task = ("Task: implement @job/spec.md on this branch, test against its acceptance criteria, commit, and write @job/build.md.\n"
                     "Read @job/repository-profile.md, @job/standards.md and @job/verify-commands.json first. A separate Test Agent writes "
                     "independent tests in parallel; do not edit existing tests. If you add tests, put them in NEW files with 'builder' in "
-                    "the name (e.g. test_<feature>_builder.py) so they never collide.")),
-                    build, ["build.md"], [("build.md", "build")], ws_write="any", protected=base_tests, post_check=check)
+                    "the name (e.g. test_<feature>_builder.py) so they never collide.") if delta is None else (
+                    "Task (AMENDMENT %d): the specification changed after you built. Read the revised @job/spec.md, the previous version "
+                    "@job/spec-before-amendment-%d.md and your @job/build.md. Change ONLY what the amendment requires on this branch; do not "
+                    "rewrite what is unaffected. Re-run the validations, commit, and add an 'Amendment %d' section to @job/build.md listing "
+                    "what you changed per acceptance criterion. A separate Test Agent updates the tests in parallel; do not edit existing tests."
+                    % (delta["n"], delta["n"], delta["n"]))
+            try:
+                self._run_agent(jid, "builder", self._header(jid, task), build, ["build.md"], [("build.md", "build")],
+                                ws_write="any", protected=base_tests, post_check=check,
+                                label=None if delta is None else "builder-amend%d" % delta["n"])
             except Exception as e:  # collected and re-raised after both finish
                 errors["builder"] = e
 
@@ -462,27 +496,35 @@ class Factory:
                 errs += ["'%s' is not a test file" % p for s, p in changed if not is_test_path(p)]
                 errs += ["existing test '%s' was %s" % (p, s) for s, p in changed if s != "A"]
                 errs += self._testagent_errors(jid, user_facing_of(_read_text(self.jf(jid, "spec.md"))))
+                if delta is not None and gitops.head(tests) == delta["tests_head"] and _read_text(self.jf(jid, "test-agent.md")) == delta["report"]:
+                    errs.append("nothing changed: update the tests (and the coverage lines in test-agent.md) for the criteria the amendment changed")
                 return errs
-            try:
-                self._run_agent(jid, "test_agent", self._header(jid, (
-                    "Task (WRITE mode): create independent, executable tests from @job/spec.md, following the repository's test layout, "
+            task = ("Task (WRITE mode): create independent, executable tests from @job/spec.md, following the repository's test layout, "
                     "commit them, and write @job/test-agent.md (under 'Execution results' write 'not yet executed against the "
                     "implementation'). The implementation does not exist yet in your workspace; derive expectations from the spec only. "
                     "Map every AC id to a named test under '## Coverage' and fill '## Scenario coverage' (one line per scenario class). "
                     "If the spec says 'User-facing: yes', also write @job/browser-plan.json as described in your instructions. "
-                    "Read @job/repository-profile.md and @job/standards.md first.")),
-                    tests, ["test-agent.md", "browser-plan.json"], [("test-agent.md", "testagent")], ws_write="tests",
-                    protected=base_tests, post_check=check)
+                    "Read @job/repository-profile.md and @job/standards.md first.") if delta is None else (
+                    "Task (WRITE mode, AMENDMENT %d): the specification changed after you wrote the tests. Read the revised @job/spec.md and "
+                    "the previous version @job/spec-before-amendment-%d.md. Update your own tests in this workspace: change or remove tests of "
+                    "criteria that changed, add tests for new criteria and scenarios, keep the rest. Commit, then rewrite @job/test-agent.md "
+                    "so '## Coverage' maps EVERY current AC id to a named test and '## Scenario coverage' is complete (under 'Execution results' "
+                    "write 'not yet executed against the implementation'). If the spec says 'User-facing: yes', update @job/browser-plan.json too. "
+                    "Never edit pre-existing tests." % (delta["n"], delta["n"]))
+            try:
+                self._run_agent(jid, "test_agent", self._header(jid, task), tests, ["test-agent.md", "browser-plan.json"],
+                                [("test-agent.md", "testagent")], ws_write="tests", protected=base_tests, post_check=check,
+                                label=None if delta is None else "test_agent-amend%d" % delta["n"])
             except Exception as e:
                 errors["test_agent"] = e
 
         self._set(jid, stage="implement")
         threads = []
-        if not self._builder_done(jid):
+        if delta is not None or not self._builder_done(jid):
             threads.append(threading.Thread(target=builder))
         else:
             self._agent_status(jid, "builder", "completed")
-        if not self._tests_done(jid):
+        if delta is not None or not self._tests_done(jid):
             threads.append(threading.Thread(target=tester))
         else:
             self._agent_status(jid, "test_agent", "completed")
@@ -490,8 +532,11 @@ class Factory:
             t.start()
         for t in threads:
             t.join()
+        if any(isinstance(e, Cancelled) for e in errors.values()):
+            raise next(e for e in errors.values() if isinstance(e, Cancelled))
         if errors:
             raise AgentFailed("; ".join("%s: %s" % (k, v) for k, v in errors.items()))
+        meta = self.meta(jid)  # fresh: the amendment code path may have updated it while the agents worked
         meta["test_files"] = [p for _, p in gitops.changed_files(tests, meta["base_commit"])]
         self.save_meta(jid, meta)
         if not gitops.is_ancestor(build, "factory/%s-tests" % jid, "HEAD"):
@@ -653,6 +698,8 @@ class Factory:
             t.start()
         for t in threads:  # WAIT FOR ALL: never act on a partial round
             t.join()
+        if any(isinstance(e, Cancelled) for e in errors.values()):
+            raise next(e for e in errors.values() if isinstance(e, Cancelled))
         if gitops.head(build) != head_before or gitops.dirty_files(build, untracked=False) != tracked_before:
             gitops.git(build, "reset", "--hard", head_before)
             self.board.patch(jid, lambda j: j["warnings"].append("round %d: a reviewer modified tracked files; changes were reverted" % n))
@@ -743,6 +790,7 @@ class Factory:
             raise Escalate("Approver said APPROVE but the final round has unresolved CHANGES or failing validation")
         if te.get("integrity_violations"):
             raise Escalate("existing tests were modified or deleted: " + "; ".join(te["integrity_violations"]))
+        self._checkpoint(jid)  # a change requested while the approver worked must not be delivered unapplied
         self._deliver(jid)
 
     def _deliver(self, jid, human=False):
@@ -830,6 +878,180 @@ class Factory:
         self._release_workspaces(jid, repo)
         self.log("%s: pull request opened: %s" % (jid, url))
 
+    # -- changing a request mid-way: amendments and cancel (core/amendments.py) --------------------------------------------
+    def amend_cap(self):
+        return max(1, int((self.runtime.get("amend") or {}).get("max_per_job", 2)))
+
+    def _rounds(self, jid):
+        return sorted(int(m.group(1)) for d in os.listdir(self.jdir(jid)) for m in [re.match(r"^round-(\d+)$", d)] if m)
+
+    def _sync_amend_board(self, jid):
+        self._set(jid, amendments=self.amendments(jid).summary())
+
+    def _checkpoint(self, jid):
+        """Called between stages, never inside an agent: honour a cancel request, then apply amendments recorded so far."""
+        cancel = self.cancel_requested(jid)
+        if cancel is not None:
+            raise Cancelled(cancel.get("reason") or "cancelled by a human")
+        if self.amendments(jid).unapplied():
+            self._apply_amendments(jid)
+            raise _Amended()  # the pipeline restarts; every step skips work that is still valid
+
+    def _apply_amendments(self, jid):
+        am = self.amendments(jid)
+        while True:
+            batch, items = am.claim_batch()
+            if not items:
+                return
+            self.log("%s: applying amendment(s) %s" % (jid, ", ".join(str(i["n"]) for i in items)))
+            self._apply_batch(jid, batch, items)
+            am.mark_applied(batch)
+            self._sync_amend_board(jid)
+
+    def _apply_batch(self, jid, batch, items):
+        """Revise the spec, redo only the delta of the build and the tests, and void the old review rounds and approval.
+        Each step records itself in jobs/<id>/amendments/batch-N.json, so a crash part-way resumes instead of starting over."""
+        state_path = self.jf(jid, "amendments", "batch-%d.json" % batch)
+        state = _read_json(state_path, {}) or {}
+
+        def save(**kw):
+            state.update(kw)
+            _write_json(state_path, state)
+        self._set(jid, stage="amending")
+        spec_path = self.jf(jid, "spec.md")
+        if validate_file(spec_path, "spec"):  # no valid spec yet: nothing to revise; every agent's task now carries the amendment
+            return
+        meta, repo = self.meta(jid), self.meta(jid)["repository_path"]
+        old_spec = self.jf(jid, "spec-before-amendment-%d.md" % batch)
+        if not os.path.exists(old_spec):
+            shutil.copyfile(spec_path, old_spec)
+        if not state.get("spec_revised"):
+            before, numbers = _read_text(old_spec).strip(), [i["n"] for i in items]
+
+            def spec_check():
+                text, errs = _read_text(spec_path), []
+                if text.strip() == before:
+                    errs.append("the spec is unchanged: apply the amendment to it")
+                errs += ["record 'Amendment %d' under a '## Amendments' section of the spec, naming the criteria it changed, added or removed" % n
+                         for n in numbers if not re.search(r"Amendment\s+%d\b" % n, text)]
+                return errs
+            self._run_agent(jid, "spec_writer", self._header(jid, (
+                "Task (REVISE for AMENDMENT %d): the request changed after the spec was written (see the amendments above). The previous spec "
+                "is saved as @job/spec-before-amendment-%d.md: read it, then rewrite @job/spec.md. Keep the id and wording of every acceptance "
+                "criterion the amendment does not touch; change the ones it affects; give new criteria the next free AC id; drop withdrawn ones "
+                "and say so. Keep the same required sections (Scenarios, Screens and User journeys too when User-facing: yes) and end with "
+                "'## Amendments': one line per amendment, 'Amendment N: <what changed>. Changed: AC-x. Added: AC-y. Removed: none.'")),
+                self._ensure_ws(jid, "base"), ["spec.md"], [("spec.md", "spec")], post_check=spec_check, label="spec_writer-amend%d" % batch)
+            save(spec_revised=True)
+        build_branch, tests_branch = "factory/" + jid, "factory/%s-tests" % jid
+        has_work = any(gitops.branch_exists(repo, b) and gitops.commits_ahead(self._ensure_ws(jid, w), meta["base_commit"]) > 0
+                       for b, w in ((build_branch, "build"), (tests_branch, "tests")))
+        if has_work and not state.get("implemented"):
+            if "build_head" not in state:  # the state the agents must change, recorded once so a resume judges against the same baseline
+                save(build_head=gitops.head(self._ensure_ws(jid, "build")), tests_head=gitops.head(self._ensure_ws(jid, "tests")),
+                     build_md=_read_text(self.jf(jid, "build.md")), report=_read_text(self.jf(jid, "test-agent.md")))
+            self._do_implement(jid, delta={"n": batch, **{k: state[k] for k in ("build_head", "tests_head", "build_md", "report")}})
+            save(implemented=True)
+        if not state.get("rounds_reset"):
+            last = (self._rounds(jid) or [0])[-1]
+            if last:  # reviews and approval judged the old spec: they start again, with a fresh rework budget
+                m = self.meta(jid)
+                m["round_floor"], m["round_limit"] = last, last + int(self.runtime["max_review_rounds"])
+                self.save_meta(jid, m)
+            if os.path.exists(self.jf(jid, "decision.md")):
+                os.replace(self.jf(jid, "decision.md"), self.jf(jid, "decision-before-amendment-%d.md" % batch))
+            if last or os.path.exists(self.jf(jid, "decision-before-amendment-%d.md" % batch)):
+                self._set(jid, decision="pending", test_execution="pending", browser_check="pending",
+                          reviews={k: "pending" for k in REVIEW_KEYS})
+            save(rounds_reset=True)
+
+    def _late_amendments(self, jid):
+        """The job was delivered before some amendments were picked up: say so instead of dropping them silently."""
+        if (self.board.get(jid) or {}).get("status") != "completed":
+            return
+        n = self.amendments(jid).mark_not_applied("the job was delivered before this amendment was applied")
+        if n:
+            self.board.patch(jid, lambda j: j["warnings"].append(
+                "%d amendment(s) arrived after delivery and were NOT applied: start a new request for them" % n))
+        self._sync_amend_board(jid)
+
+    def _untag_backlog(self, jid):
+        with self._backlog_lock:
+            text = _read_text(self.backlog_path)
+            if "<!-- job:%s -->" % jid in text:
+                _write_text(self.backlog_path, text.replace(" <!-- job:%s -->" % jid, ""))
+
+    def _finalize_cancel(self, jid, reason):
+        """Mark a job cancelled. Its branches, evidence and reports stay; only the working copies are released."""
+        self._set(jid, stage="cancelled", status="cancelled", reason=("cancelled: " + (reason or "by a human"))[:600])
+        self._untag_backlog(jid)  # the backlog item can be run again
+        try:
+            self._release_workspaces(jid, self.meta(jid)["repository_path"])
+        except (gitops.GitError, OSError, FactoryError) as e:
+            self.log("%s: could not remove the working copies: %s" % (jid, e))
+        self.log("%s: cancelled (%s); branch factory/%s kept" % (jid, reason or "by a human", jid))
+
+    def _resolve(self, ident):
+        """A job id, or a queue request id such as q-003 -> (job id or None, queue request or None)."""
+        if self.board.get(ident):
+            return ident, None
+        entry = next((e for e in self.queue.snapshot()[0] if e["id"] == ident), None)
+        if entry:
+            return entry.get("job"), entry
+        raise FactoryError("unknown job or request '%s' (see: factory status)" % ident)
+
+    def amend_job(self, ident, text):
+        """Change the requirement of a job that has not been delivered. -> {"job", "item", "applied_now", "note"}.
+        A running job applies it at its next stage boundary; a job that is not running is continued now (like `resume`)."""
+        jid, entry = self._resolve(ident)
+        cap = self.amend_cap()
+        if jid is None:  # still waiting in the queue: nothing has run, so the request itself is edited
+            try:
+                item = self.queue.amend(entry["id"], text, cap)
+            except (amendments.AmendError, QueueFull) as e:
+                raise FactoryError(str(e))
+            return {"job": None, "item": item, "applied_now": True, "note": "the request is still queued; it will start with the amended requirement"}
+        job = self.board.get(jid)
+        if job["status"] == "cancelled":
+            raise FactoryError("job %s was cancelled; submit a new request" % jid)
+        if job["status"] == "completed":
+            raise FactoryError("job %s is already delivered%s. Changing delivered work is a new request: submit it once the pull request is "
+                               "merged or closed" % (jid, " (pull request %s)" % job["pr_url"] if job.get("pr_url") else ""))
+        try:
+            item = self.amendments(jid).add(text, cap)
+        except amendments.AmendError as e:
+            raise FactoryError(str(e))
+        self._sync_amend_board(jid)
+        if self.job_running(jid):
+            return {"job": self.board.get(jid), "item": item, "applied_now": False,
+                    "note": "recorded; the running job applies it at its next stage boundary (it is in '%s' now)" % job["stage"]}
+        try:
+            job = self.run_job(jid)
+        except FactoryError as e:  # another process picked the job up in the meantime: it applies the amendment at its next boundary
+            return {"job": self.board.get(jid), "item": item, "applied_now": False, "note": "recorded (%s)" % e}
+        return {"job": job, "item": item, "applied_now": True, "note": ""}
+
+    def cancel_job(self, ident, reason=""):
+        """Stop a job that has not been delivered. A running job stops within one model step. -> {"job", "stopped", "note"}"""
+        jid, entry = self._resolve(ident)
+        if jid is None:
+            try:
+                self.queue.cancel(entry["id"], reason)
+            except amendments.AmendError as e:
+                raise FactoryError(str(e))
+            return {"job": None, "stopped": True, "note": "the queued request was removed"}
+        job = self.board.get(jid)
+        if job["status"] == "completed":
+            raise FactoryError("job %s is already delivered%s; close the pull request by hand" % (
+                jid, " (pull request %s)" % job["pr_url"] if job.get("pr_url") else ""))
+        if job["status"] == "cancelled":
+            return {"job": job, "stopped": True, "note": "already cancelled"}
+        amendments.request_cancel(self.jf(jid, "cancel.json"), reason)
+        if self.job_running(jid):
+            return {"job": job, "stopped": False, "note": "cancel requested; the job stops within one model step"}
+        self._finalize_cancel(jid, reason)
+        return {"job": self.board.get(jid), "stopped": True, "note": ""}
+
     # -- driving a job -------------------------------------------------------------------------------------------
     def _lock(self, jid):
         path = self.jf(jid, ".lock")
@@ -885,7 +1107,15 @@ class Factory:
         self._heartbeat_start()
         try:
             self._set(jid, status="in_progress", reason="")
-            self._pipeline(jid)
+            while True:
+                try:
+                    self._pipeline(jid)
+                    break
+                except _Amended:
+                    self.log("%s: amendment applied; continuing from the revised spec" % jid)
+            self._late_amendments(jid)
+        except Cancelled as e:
+            self._finalize_cancel(jid, str(e))
         except Escalate as e:
             self._needs_human(jid, str(e))
         except AgentFailed as e:
@@ -906,24 +1136,32 @@ class Factory:
         self._set(jid, stage="needs-human", status="needs-human", reason=reason[:600])
 
     def _pipeline(self, jid):
+        # _checkpoint() sits between stages: a cancel request or an amendment is handled there, never mid-agent.
+        self._checkpoint(jid)
         self._do_discovery(jid)
+        self._checkpoint(jid)
         self._do_spec(jid)
+        self._checkpoint(jid)
         self._do_implement(jid)
-        n = 1
+        n = int(self.meta(jid).get("round_floor", 0)) + 1  # rounds before an amendment judged the old spec: they are not counted again
         while True:
+            self._checkpoint(jid)
             limit = int(self.meta(jid)["round_limit"])
             self._set(jid, round=n, round_limit=limit, history=self._history(jid, n))
             if not self._round_complete(jid, n):
                 os.makedirs(self.jf(jid, "round-%d" % n), exist_ok=True)
                 self._required_reviews(jid, n)
                 self._test_agent_execute(jid, n)
+                self._checkpoint(jid)
                 self._test_execution(jid, n)
                 browser = self._browser_check(jid, n)
                 if browser.get("overall") == "unavailable":
                     raise Escalate("round %d: browser verification of the user-facing change could not run, so it is NOT treated as passed "
                                    "(%s). Fix the environment then run: factory resume %s, or verify by hand and run: factory approve %s"
                                    % (n, browser.get("reason", "no reason given"), jid, jid))
+                self._checkpoint(jid)
                 self._review_round(jid, n)
+                self._checkpoint(jid)  # reviews written, verdicts not acted on yet: an amendment now voids this round
             verdicts, te = self._round_result(jid, n)
             self._set(jid, reviews={**{k: "not_required" for k in REVIEW_KEYS}, **verdicts}, test_execution=te.get("overall", "pending"))
             rd = self.jf(jid, "round-%d" % n)
@@ -938,8 +1176,10 @@ class Factory:
                 if (te.get("browser") or {}).get("overall") not in ("passed", "not_required"):
                     why.append("browser verification %s" % (te.get("browser") or {}).get("overall", "?"))
                 raise Escalate("round %d still has unresolved findings (%s); %d-round limit reached" % (n, ", ".join(why), limit))
+            self._checkpoint(jid)
             self._rework(jid, n)
             n += 1
+        self._checkpoint(jid)
         self._approval(jid, n)
 
     def _history(self, jid, upto):
@@ -1003,13 +1243,17 @@ class Factory:
         except Exception as e:  # noqa: BLE001  (run_job handles the expected failures itself)
             self.queue.finish(qid, "failed", "unexpected error: %s" % e)
             raise
-        self.queue.finish(qid, {"completed": "done", "needs-human": "needs-human"}.get(job["status"], "failed"), job.get("reason") or "")
+        self.queue.finish(qid, {"completed": "done", "needs-human": "needs-human", "cancelled": "cancelled"}.get(job["status"], "failed"),
+                          job.get("reason") or "")
         return job
 
-    def work_queue(self, watch=False, poll_seconds=5.0, on_job=None):
-        """Worker loop: run queued requests in order while capacity allows. Returns when the queue is empty (never, if `watch`)."""
+    def work_queue(self, watch=False, poll_seconds=5.0, on_job=None, stop=None):
+        """Worker loop: run queued requests in order while capacity allows. Returns when the queue is empty (never, if `watch`),
+        or when the `stop` event is set (checked between requests; a running job is not interrupted)."""
         ran = []
         while True:
+            if stop is not None and stop.is_set():
+                return ran
             entry = self.queue.claim(self.queue_limits()[0])
             if entry:
                 job = self.run_claimed(entry)
@@ -1020,7 +1264,10 @@ class Factory:
                 continue
             if not watch and self.queue.waiting() == 0:
                 return ran
-            time.sleep(poll_seconds)  # at the concurrency limit (another worker is busy) or watching for new requests
+            if stop is not None:
+                stop.wait(poll_seconds)
+            else:
+                time.sleep(poll_seconds)  # at the concurrency limit (another worker is busy) or watching for new requests
 
     def recover(self):
         """Reconcile board with reality after a crash/restart. Returns ids of interrupted jobs."""
@@ -1051,6 +1298,9 @@ class Factory:
         job = self.board.get(jid)
         if not job or job["stage"] != "needs-human":
             raise FactoryError("job %s is not waiting for a human (stage: %s)" % (jid, job and job["stage"]))
+        if self.amendments(jid).unapplied():
+            raise FactoryError("job %s has an amendment that is not applied yet, so what was reviewed is out of date. Apply it first: "
+                               "factory resume %s (or cancel the job)" % (jid, jid))
         meta = self.meta(jid)
         meta["human_approved"] = {"at": now(), "by": os.environ.get("USERNAME") or os.environ.get("USER") or "unknown"}
         self.save_meta(jid, meta)

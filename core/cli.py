@@ -8,9 +8,15 @@
   factory next [--repo <repo>] [--verify "<cmd>" ...]
   factory status
   factory report                                                write and print the status report (status.json / status.md)
+  factory history [<rows>]                                      tokens, cost, tests and station over time (status-history.jsonl)
+  factory dashboard [--port 8080] [--no-worker] [--repo <repo>] serve the dashboard; its "New ticket" form queues requests,
+        and (unless --no-worker) the same process runs them. Listens on 127.0.0.1 only.
   factory resume [<job-id>]
   factory approve <job-id>
   factory rework <job-id> "<note>"
+  factory amend <job-id|request-id> "<change>"                  change the requirement of a job that is not delivered yet
+        (a running job applies it at its next stage boundary; the spec is revised and only the delta is rebuilt and re-reviewed)
+  factory cancel <job-id|request-id> ["<reason>"]               stop a job that is not delivered; its branch and evidence stay
   factory doctor
 """
 import json
@@ -22,7 +28,7 @@ from .model_adapter import ConfigError, ModelError
 from . import status_report
 from .orchestrator import ROLES, Factory, FactoryError
 
-COMMANDS = {"next", "status", "resume", "approve", "rework", "doctor", "help", "worker", "report"}
+COMMANDS = {"next", "status", "resume", "approve", "rework", "doctor", "help", "worker", "report", "history", "amend", "cancel", "dashboard"}
 REPO_COMMANDS = {"init", "run", "submit"}
 
 
@@ -51,6 +57,10 @@ def _print_job(job):
     print("    reviews: %s" % rev)
     if job.get("pr_url"):
         print("    pull request: %s" % job["pr_url"])
+    am = job.get("amendments") or {}
+    if am.get("applied") or am.get("pending") or am.get("not_applied"):
+        print("    amendments: %d applied, %d pending%s" % (am.get("applied", 0), am.get("pending", 0),
+                                                           (", %d NOT applied (job was delivered first)" % am["not_applied"]) if am.get("not_applied") else ""))
     u = job.get("usage") or {}
     if u.get("calls"):
         from .usage import money
@@ -78,6 +88,7 @@ def main(argv=None):
         verify = _pop_flag(args, "--verify")
         repo_flag = _pop_flag(args, "--repo")
         now_switch, watch_switch = _pop_switch(args, "--now"), _pop_switch(args, "--watch")
+        no_worker, port_flag = _pop_switch(args, "--no-worker"), _pop_flag(args, "--port")
         if args[0] in COMMANDS:
             cmd, repo = args[0], (repo_flag[0] if repo_flag else None)
             rest = args[1:]
@@ -115,12 +126,38 @@ def main(argv=None):
             print(status_report.render_text(rep), end="")
             print("(written to %s and %s)" % (os.path.join(f.fdir, "status.md"), os.path.join(f.fdir, "status.json")))
             return 0
+        if cmd == "dashboard":
+            from .dashboard_server import DashboardServer
+            try:
+                port = int(port_flag[0]) if port_flag else 8080
+            except ValueError:
+                raise FactoryError("--port needs a number")
+            try:
+                server = DashboardServer(f, port=port, with_worker=not no_worker, extra_repos=repo_flag)
+            except OSError as e:
+                raise FactoryError("cannot listen on 127.0.0.1:%d (%s); try --port" % (port, e))
+            print("dashboard: http://127.0.0.1:%d/   (Ctrl+C to stop)\n%s" % (
+                server.port, "new tickets are queued and run by this process (max %d at once)" % f.queue_limits()[0] if not no_worker
+                else "worker off: queue tickets here, run them with: python factory.py worker"))
+            server.serve_forever()
+            return 0
+        if cmd == "history":
+            rows = int(rest[0]) if rest and rest[0].isdigit() else 20
+            print(status_report.render_history(status_report.read_history(status_report.history_path(f), last=rows)), end="")
+            return 0
+        if cmd == "cancel":
+            if not rest:
+                raise FactoryError('usage: factory cancel <job-id|request-id> ["<reason>"]')
+            res = f.cancel_job(rest[0], rest[1] if len(rest) > 1 else "")
+            jid = res["job"]["id"] if res.get("job") else rest[0]
+            print("%s: %s" % (rest[0], res["note"] or "cancelled; branch factory/%s and its evidence are kept" % jid))
+            return 0
         if cmd == "worker":
             f.recover()
             print("worker started (max %d job(s) at once across all workers)%s" % (f.queue_limits()[0], "; watching for new requests" if watch_switch else ""))
             ran = f.work_queue(watch=watch_switch, on_job=_print_job)
             print("queue empty: %d request(s) processed" % len(ran))
-            return 0 if all(j["status"] in ("completed", "needs-human") for j in ran) else 1
+            return 0 if all(j["status"] in ("completed", "needs-human", "cancelled") for j in ran) else 1
 
         interrupted = f.recover()
         if interrupted and cmd in ("run", "next"):
@@ -154,8 +191,16 @@ def main(argv=None):
             if len(rest) < 2:
                 raise FactoryError('usage: factory rework <job-id> "<note>"')
             job = f.rework_job(rest[0], rest[1])
+        elif cmd == "amend":
+            if len(rest) < 2:
+                raise FactoryError('usage: factory amend <job-id|request-id> "<change>"')
+            res = f.amend_job(rest[0], rest[1])
+            print("amendment %d recorded for %s%s" % (res["item"]["n"], rest[0], (": " + res["note"]) if res["note"] else ""))
+            if res["job"] is None or not res["applied_now"]:
+                return 0
+            job = res["job"]
         _print_job(job)
-        return 0 if job["status"] in ("completed", "needs-human") else 1
+        return 0 if job["status"] in ("completed", "needs-human", "cancelled") else 1
     except (FactoryError, ConfigError, GitError) as e:
         print("error: %s" % e, file=sys.stderr)
         return 2

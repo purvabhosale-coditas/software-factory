@@ -99,19 +99,24 @@ python factory.py worker [--watch]               # run queued requests, oldest f
 python factory.py next                           # first unchecked item of factory/backlog.md (repo = last job's, or --repo)
 python factory.py status
 python factory.py report                         # write + print the status report (factory/status.md and status.json)
+python factory.py history [rows]                 # tokens, cost, tests, commits and station over time (factory/status-history.jsonl)
+python factory.py amend <job-id|q-id> "change"   # change the requirement of a job that is not delivered yet (see below)
+python factory.py cancel <job-id|q-id> ["why"]   # stop a job that is not delivered; its branch and evidence stay
 python factory.py resume [job-id]                # continue interrupted jobs from their last valid stage
 python factory.py approve <job-id>               # human approves a needs-human job → validated, then the pull request is opened (or merged); also retries a failed PR step
 python factory.py rework <job-id> "note"         # human sends a needs-human job back to the Builder (+2 rounds, max 2 times)
 
-# 3. dashboard (read-only, polls board.json every 3 s)
-cd factory && python -m http.server 8080         # open http://localhost:8080/dashboard.html
+# 3. dashboard
+python factory.py dashboard                      # http://127.0.0.1:8080/ : board, report, trend AND the "New ticket" form (see below)
+python factory.py dashboard --no-worker          # tickets are only queued; run them with `python factory.py worker`
+cd factory && python -m http.server 8080         # read-only alternative: no ticket form, nothing can be started from the page
 ```
 
 Tests: `python -m unittest discover -s tests -v`.
 
 ## Status report, cost, and new requests mid-run
 
-**Status report.** While any job runs (and once more when it stops) the Orchestrator rewrites `factory/status.md` and `factory/status.json` every `status.interval_seconds` (default 120). It is written by the factory, never by an agent, in the same shape every time:
+**Status report.** While any job runs (and once more when it stops) the Orchestrator rewrites `factory/status.md` and `factory/status.json` every `status.interval_seconds` (default 60, minimum 5). It is written by the factory, never by an agent, in the same shape every time:
 
 ```
 # status · team agent-grid · 14:45
@@ -127,7 +132,33 @@ Every value comes from the run itself: **tests** are parsed from the test runner
 
 **Cost.** Each model call appends to `jobs/<id>/usage.jsonl`. Tokens are the backend's own `usage` numbers when it returns them; otherwise they are estimated from text length and the report says how many calls were estimated. Cost = tokens × the price you set per model alias in `config/models.yaml` (`price_input_per_million`, `price_output_per_million`). **No price set means "unpriced (N tokens)", never $0.** Calls that fail and are retried are not counted (their tokens are unknown), so a flaky backend makes cost an underestimate.
 
-**New requests while a job is running.** Several factory processes can safely work at once: `board.json`, job ids, `backlog.md` and the queue are guarded by a cross-process file lock (stale locks from a crashed process are taken over). `queue.max_concurrent` (default 1) caps how many jobs run at the same time across all processes. If you run `factory run` while the limit is reached, the request is queued instead (`--now` overrides); `factory submit` always queues; `factory worker` takes requests in order and never exceeds the limit (run `worker --watch` to keep it waiting for new ones; start several workers if the limit is above 1). A worker that crashes before its job started puts the request back in line; if the job had started, the request shows as `interrupted` and `factory resume <job>` continues it. `queue.max_queued` bounds the waiting list. **Not supported:** changing the requirement of a job that is already running; send a new request, or use `factory rework` once it is in needs-human.
+**New requests while a job is running.** Several factory processes can safely work at once: `board.json`, job ids, `backlog.md` and the queue are guarded by a cross-process file lock (stale locks from a crashed process are taken over). `queue.max_concurrent` (default 1) caps how many jobs run at the same time across all processes. If you run `factory run` while the limit is reached, the request is queued instead (`--now` overrides); `factory submit` always queues; `factory worker` takes requests in order and never exceeds the limit (run `worker --watch` to keep it waiting for new ones; start several workers if the limit is above 1). A worker that crashes before its job started puts the request back in line; if the job had started, the request shows as `interrupted` and `factory resume <job>` continues it. `queue.max_queued` bounds the waiting list.
+
+**History, minute by minute.** Every report is also appended as one line to `factory/status-history.jsonl`: time, station, tests, commits, tokens (prompt, completion, how many calls were estimated), cost and whether every model was priced, how many jobs are running and queued. `python factory.py history 30` prints the last 30 rows; the dashboard draws the token and cost trend from the same file. The file keeps the newest `status.history_rows` rows (default 1440, a day at one a minute). A row is written only while a job is running (and once when it stops), so a gap in the history means the factory was not running, or had stopped reporting. Cost in the history is cumulative over the last 50 jobs, like the report; it is "unpriced" until you set prices, and a "+" after the amount means some model had no price.
+
+## Tickets from the dashboard
+
+`python factory.py dashboard` serves the dashboard and adds a **+ New ticket** button. The form takes a **title**, a **description**, optional **acceptance notes** (one condition per line; the Spec Writer is told it must cover each), the **repository** (a drop-down of the repositories of earlier jobs, `--repo` values and `intake.repos` in `runtime.yaml`, or any git repository path you type) and an optional **verify command**. Submitting it queues a request exactly like `factory submit`: the text the agents receive is the title, then the description, then the acceptance notes. Unless you start with `--no-worker`, the same process runs the queue, so the ticket starts as soon as `queue.max_concurrent` allows; the dashboard shows it under "Queue" and then as a card. After that, `factory amend q-001 "..."` (or the job id) changes it and `factory cancel` stops it.
+
+This is a ticket **form**, not a link to ProofHub, Jira or GitHub: nothing is fetched from those systems and nothing is written back to them (the pull request is the only record outside the factory).
+
+What the server is and is not. It listens on `127.0.0.1` only, checks the `Host` header (DNS rebinding) and refuses a cross-site `Origin`; the write needs a random token that only the page it serves receives, and a JSON content type. It serves only what the dashboard reads (board, status, history, queue, backlog, job reports), never other files. Inputs are length-capped and the repository must be a real git repository. There are **no user accounts**: anyone who can reach `127.0.0.1:<port>` on your machine can submit tickets, and a ticket makes agents run commands against that repository, so do not expose the port (no `--host` option exists on purpose) and treat it as a single-user tool. Because tickets go through the normal queue, a request that fails validation (no model configured, bad `delivery.mode`) is refused at the form with the reason, not later.
+
+## Changing a request mid-way
+
+Use `factory amend <job-id> "the change"` for a job that is not delivered yet (running, needs-human, interrupted or failed). It is not applied under a working agent: the change is recorded in `jobs/<id>/amendments.json` and the job applies it at its **next stage boundary** (between two agents). Several amendments recorded before that boundary are applied together as one batch. What happens then:
+
+1. Every later agent task starts with the list of amendments ("where they conflict with the request, the amendment wins").
+2. If a spec exists, the Spec Writer **revises** it: the old one is kept as `spec-before-amendment-N.md`, criteria the amendment does not touch keep their ids and wording, new criteria get the next free `AC-n`, and a `## Amendments` section names what changed. The revision is rejected unless the spec really changed and mentions each amendment.
+3. If code or tests already exist, the Builder and the Test Agent run again in **delta** mode (in parallel, as before): change only what the amendment requires, update the coverage list so every current criterion maps to a test. Discovery and unaffected work are not redone.
+4. Review rounds and the approval already done judged the old spec, so they are **void**: they stay on disk as evidence (`round-N/`, `decision-before-amendment-N.md`), the next round is numbered after them, and the rework budget starts again (`max_review_rounds` fresh rounds). The approver is asked again.
+5. At most `amend.max_per_job` amendments (default 2) per job. A third is refused with advice to cancel the job and submit the combined requirement: a change that large is cheaper as a new request.
+
+If the job is not running (needs-human, interrupted, failed), `amend` records the change and continues the job at once, like `resume`; a running job just records it and says which stage it is in. `factory approve` is refused while an amendment is unapplied, because what was reviewed is out of date. A request still waiting in the queue is amended by editing its text (`factory amend q-003 "..."`).
+
+`factory cancel <job-id> ["reason"]` stops a job that is not delivered. A running job stops within **one model step** (it checks before every call), not after finishing its stage; the work already done stays on the branch `factory/<id>`, the working copies are released, the backlog item (if any) is freed to be run again, and the job ends as `cancelled`. A queued request is simply removed. A cancelled job cannot be amended or resumed: submit a new request.
+
+**Once a pull request is open the job is delivered:** `amend` and `cancel` refuse it, with the pull request's address. A change to delivered work is a new request, made after the pull request is merged or closed (an amendment that slips in while the job is being delivered is marked `not_applied` and reported as a warning on the job, never silently dropped).
 
 ## Safety model (what it does and does not guarantee)
 
@@ -146,10 +177,12 @@ factory/jobs/<id>/  job.json (orchestrator-owned)  facts.json  verify-commands.j
                     browser-plan.json (user-facing only, written by the Test Agent)
                     usage.jsonl (one line per model call: tokens, estimated or reported)
                     pr-body.md (pull_request delivery)
+                    amendments.json  spec-before-amendment-N.md  decision-before-amendment-N.md  amendments/batch-N.json (amend only)
+                    cancel.json (cancel only)
                     round-N/  required.json  test-agent-run.json  test-execution.json
                               browser-check.json  browser-check.md  browser/ (screenshots, runner output, service logs)
                               review-{security,qa,code,ux,ui}.md  consolidated-findings.md  rework-complete.json
-factory/            board.json  status.md  status.json  queue.json  backlog.md  jobs/
+factory/            board.json  status.md  status.json  status-history.jsonl  queue.json  backlog.md  jobs/
                     (each shared file has a `.lock` beside it only while a process is updating it)
 ```
 
@@ -173,6 +206,9 @@ The author's machine had no Python at the time of writing, so nothing below is i
 | Git safety (worktrees, clean-tree merge guard, base-moved re-validation) | Written, not yet run (merge path tested; base-moved path **untested**) |
 | Status report, token/cost accounting, test-count parsing | Tested with the stub model and parsers on sample output; **not seen against a real model backend or the real runners' output** (token usage fields vary by backend; unrecognised output yields "no counts") |
 | Cross-process locking and the request queue | Tested with real concurrent processes (lost-update stress on a counter and on `board.json`) and with simulated dead workers; never run with two real workers on a real repository |
+| Ticket intake from the dashboard (`factory dashboard`: form, token/Host/Origin checks, queue, in-process worker) | Server logic tested over real HTTP (validation, refusals, serving limits, a ticket run to delivery with the stub model); the form itself **has not been opened in a browser** |
+| Status history (a row per report) and the dashboard trend | History rows tested with the stub model; the dashboard trend has **not been opened in a browser**. Cost is "unpriced" until prices are set |
+| Amending and cancelling a job mid-way (stage-boundary apply, spec revision, delta rebuild, void rounds, cap, cancel within a step) | Tested end to end with the scripted stub model (amend during build, after a review round, on a needs-human job; cancel while an agent works). **Whether a real model revises a spec and changes only the delta well is untested** |
 | Pull-request delivery (push `factory/<id>` only, `gh pr create`, retry via `approve`, reuse of an existing PR) | Tested against a local bare remote and a **fake `gh`**; never run against real GitHub or the real `gh` CLI |
 | Test-report rules: AC to test mapping, ten-class scenario checklist, user-facing spec sections | Written, not yet run (unit tests exist) |
 | Browser plan validation, result judging (`evaluate`), app start/stop, escalation when unavailable | Written, not yet run (unit and end-to-end tests with a fake runner) |

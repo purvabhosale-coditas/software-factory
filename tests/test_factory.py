@@ -7,6 +7,7 @@ What this proves and what it does not:
   so these tests verify the factory's plumbing (coordination, WAIT FOR ALL, rework limit, escalation, merge,
   recovery). They say NOTHING about how well any real model performs the agent roles.
 """
+import http.client
 import json
 import os
 import re
@@ -23,8 +24,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from core import browser_check, delivery, filelock, gitops, miniyaml, status_report, testcounts, usage, validators  # noqa: E402
+from core import amendments, browser_check, delivery, filelock, gitops, miniyaml, status_report, testcounts, usage, validators  # noqa: E402
 from core.agent_runner import fit_messages, parse_action  # noqa: E402
+from core.dashboard_server import DashboardServer, ticket_feature  # noqa: E402
 from core.execution import Sandbox, check_command, is_test_path  # noqa: E402
 from core.model_adapter import ConfigError, ModelAdapter, ModelError, ModelRegistry  # noqa: E402
 from core.orchestrator import ROLES, Factory, FactoryError  # noqa: E402
@@ -730,9 +732,32 @@ def review(verdict):
             "File: calc.py:5\nProblem: strings are multiplied\nFix: validate types\n## Evidence inspected\n- calc.py\n")
 
 
+AMEND_TEST = ("import unittest\nimport calc\n\n\nclass TestAmend%d(unittest.TestCase):\n    def test_amend%d(self):\n"
+              "        self.assertEqual(calc.multiply(2, 3), 6)\n")
+
+
+def amendment_numbers(task):
+    """Amendment numbers listed in an agent's task (the Orchestrator adds '- Amendment N: ...' lines to every task once in force)."""
+    return sorted({int(n) for n in re.findall(r"^- Amendment (\d+):", task, re.M)})
+
+
+def spec_amended(task):
+    nums = amendment_numbers(task)
+    acs = "".join("AC-%d: amendment %d is honoured\n" % (2 + n, n) for n in nums)
+    notes = "".join("Amendment %d: changed behaviour. Changed: none. Added: AC-%d. Removed: none.\n" % (n, 2 + n) for n in nums)
+    return SPEC.replace("## Scenarios", acs + "## Scenarios") + "## Amendments\n" + notes
+
+
+def coverage_report(task, execution):
+    """The Test Agent's report, with a coverage line for every amendment criterion in force."""
+    extra = "".join("AC-%d -> tests/test_multiply_amend%d.py::test_amend%d\n" % (2 + n, n, n) for n in amendment_numbers(task))
+    return (TA % execution).replace("## Scenario coverage", extra + "## Scenario coverage")
+
+
 class Stub:
     def __init__(self):
-        self.calls, self.fail_roles = [], set()
+        self.calls, self.tasks, self.fail_roles = [], [], set()
+        self.hooks = {}  # role -> callable, run once on that role's next model call (used to change the request mid-run)
         self.security_mode, self.approver_mode = "round1_changes", "approve"
         self.ui, self.plan = False, None  # ui: the spec says User-facing: yes; plan: browser-plan.json the Test Agent writes
         stub = self
@@ -747,6 +772,11 @@ class Stub:
                 role = re.match(r"ROLE: (\w+)", msgs[0]["content"]).group(1)
                 step = sum(1 for m in msgs if m["role"] == "assistant")
                 stub.calls.append(role)
+                if step == 0:
+                    stub.tasks.append((role, msgs[1]["content"]))
+                hook = stub.hooks.pop(role, None)
+                if hook:
+                    hook()
                 if role in stub.fail_roles:
                     self.send_response(500)
                     self.end_headers()
@@ -771,8 +801,19 @@ class Stub:
         commit = lambda msg: act(action="run", command='git add -A && git commit -m "%s"' % msg)
         if role == "repository_discovery":
             s = [act(action="read_file", path="@job/facts.json"), put("@job/repository-profile.md", PROFILE), FIN]
+        elif role == "spec_writer" and "REVISE" in task:
+            s = [act(action="read_file", path="@job/spec-before-amendment-1.md"), put("@job/spec.md", spec_amended(task)), FIN]
         elif role == "spec_writer":
             s = [act(action="read_file", path="@job/repository-profile.md"), put("@job/spec.md", SPEC_UI if self.ui else SPEC), FIN]
+        elif role == "builder" and "AMENDMENT" in task:
+            n = max(amendment_numbers(task) or [1])
+            s = [act(action="read_file", path="calc.py"), put("calc.py", CALC_V1 + "\n\ndef amended():\n    return %d\n" % n),
+                 put("@job/build.md", BUILD + "## Amendment %d\nadded amended()\n" % n), commit("apply amendment %d" % n), FIN]
+        elif role == "test_agent" and "AMENDMENT" in task:
+            n = max(amendment_numbers(task) or [1])
+            s = [put("tests/test_multiply_amend%d.py" % n, AMEND_TEST % (n, n)),
+                 put("@job/test-agent.md", coverage_report(task, "not yet executed against the implementation")),
+                 commit("add amendment %d tests" % n), FIN]
         elif role == "builder" and "REWORK" in task:
             s = [act(action="read_file", path="@job/round-1/consolidated-findings.md"), put("calc.py", CALC_V2),
                  put("@job/build.md", BUILD + "## Round 1 rework\nvalidated input\n"), commit("validate input"), FIN]
@@ -785,7 +826,7 @@ class Stub:
                 s.append(put("@job/browser-plan.json", json.dumps(self.plan)))
             s += [commit("add multiply tests"), FIN]
         elif role == "test_agent":
-            s = [act(action="run", command=unittest_cmd), put("@job/test-agent.md", TA % "ran unittest discover: exit 0"), FIN]
+            s = [act(action="run", command=unittest_cmd), put("@job/test-agent.md", coverage_report(task, "ran unittest discover: exit 0")), FIN]
         elif role == "approver":
             text = ("APPROVE\n\n## Reason\nall reviews pass and tests ran" if self.approver_mode == "approve"
                     else "ESCALATE\n\n## Reason\na human should look at this")
@@ -1087,6 +1128,126 @@ class TestModelAdapter(unittest.TestCase):
         self.assertEqual(a.chat([{"role": "user", "content": "ping"}]), "echo:ping")
 
 
+class TestAmendments(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.am = amendments.Amendments(os.path.join(self.tmp, "jobs", "001-x", "amendments.json"))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_amendments_are_numbered_and_capped(self):
+        a, b = self.am.add("first change", 2), self.am.add("second change", 2)
+        self.assertEqual((a["n"], b["n"], a["status"]), (1, 2, "pending"))
+        with self.assertRaises(amendments.AmendError) as ctx:
+            self.am.add("third change", 2)
+        self.assertIn("amend.max_per_job", str(ctx.exception))
+        with self.assertRaises(amendments.AmendError):
+            self.am.add("   ", 5)
+        self.assertEqual(len(self.am.items()), 2)
+
+    def test_pending_items_form_one_batch_that_survives_a_crash(self):
+        self.am.add("one", 9)
+        self.am.add("two", 9)
+        batch, items = self.am.claim_batch()
+        self.assertEqual((batch, [i["n"] for i in items]), (1, [1, 2]))
+        self.am.add("three", 9)                                              # arrives while batch 1 is being applied
+        again, items = self.am.claim_batch()                                 # the crashed batch is finished first
+        self.assertEqual((again, [i["n"] for i in items]), (1, [1, 2]))
+        self.assertEqual([i["n"] for i in self.am.in_force()], [1, 2])       # agents see the batch in progress, not the waiting one
+        self.am.mark_applied(1)
+        batch, items = self.am.claim_batch()
+        self.assertEqual((batch, [i["n"] for i in items]), (2, [3]))
+        self.am.mark_applied(2)
+        self.assertEqual(self.am.claim_batch(), (None, []))
+        self.assertEqual(self.am.summary(), {"applied": 3, "pending": 0, "not_applied": 0})
+
+    def test_late_items_are_marked_not_applied(self):
+        self.am.add("too late", 9)
+        self.assertEqual(self.am.mark_not_applied("the job was delivered first"), 1)
+        self.assertEqual((self.am.unapplied(), self.am.summary()["not_applied"]), ([], 1))
+        self.assertEqual(self.am.in_force(), [])
+
+    def test_text_for_agents_lists_each_amendment(self):
+        self.assertEqual(amendments.render_for_agents([]), "")
+        self.am.add("make it\nfaster", 9)
+        self.am.claim_batch()
+        text = amendments.render_for_agents(self.am.in_force())
+        self.assertIn("- Amendment 1: make it faster", text)
+        self.assertIn("amendment wins", text)
+
+    def test_cancel_request_file(self):
+        path = os.path.join(self.tmp, "jobs", "001-x", "cancel.json")
+        self.assertIsNone(amendments.cancel_requested(path))
+        amendments.request_cancel(path, "wrong direction")
+        self.assertEqual(amendments.cancel_requested(path)["reason"], "wrong direction")
+        write(path, "not json")                                              # a damaged file still counts as a request
+        self.assertEqual(amendments.cancel_requested(path), {"reason": ""})
+
+
+class TestStatusHistory(unittest.TestCase):
+    class Fake:
+        def __init__(self, fdir):
+            self.fdir = fdir
+
+        def log(self, msg):
+            pass
+
+    @staticmethod
+    def rep(t, tokens=100, usd=0.5, complete=True):
+        return {"generated_epoch": t, "generated_at": "x", "station": "build", "task": {"index": 1, "total": 2, "title": "t"},
+                "tests": {"text": "3 of 4 passing", "passing": 3, "total": 4}, "commits": 2,
+                "cost": {"calls": 5, "prompt_tokens": tokens, "completion_tokens": 10, "estimated_calls": 5, "usd": usd, "complete": complete},
+                "stuck_on": [], "queue": {"active_jobs": 1, "queued": 0}}
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.f = self.Fake(self.tmp)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_default_interval_is_one_minute(self):
+        self.assertEqual(status_report.settings({})["interval_seconds"], 60)
+        self.assertEqual(miniyaml.load(os.path.join(ROOT, "config", "runtime.yaml"))["status"]["interval_seconds"], 60)
+
+    def test_row_carries_the_numbers_of_the_report(self):
+        row = status_report.history_row(self.rep(1000, tokens=90))
+        self.assertEqual((row["tokens"], row["calls"], row["cost_usd"], row["tests_passing"], row["tests_total"], row["commits"]),
+                         (100, 5, 0.5, 3, 4, 2))
+        self.assertEqual((row["station"], row["task"], row["running"]), ("build", "1 of 2", 1))
+
+    def test_rows_accumulate_in_time_order_and_the_file_is_trimmed(self):
+        path = status_report.history_path(self.f)
+        for i in range(30):
+            status_report.append_history(self.f, self.rep(1000 + i, tokens=i), keep=10)
+        rows = status_report.read_history(path)
+        self.assertLessEqual(len(rows), 12)                                  # trimmed in one go once it passes keep * 1.2
+        self.assertGreaterEqual(len(rows), 10)
+        self.assertEqual(rows[-1]["t"], 1029)                                # the newest is always kept
+        self.assertEqual([r["t"] for r in rows], sorted(r["t"] for r in rows))
+        self.assertIsNone(status_report.append_history(self.f, self.rep(5), keep=10))   # a clock that went backwards adds nothing
+        self.assertEqual(status_report.read_history(path, last=3)[-1]["t"], 1029)
+
+    def test_damaged_lines_are_skipped(self):
+        path = status_report.history_path(self.f)
+        status_report.append_history(self.f, self.rep(1000), keep=10)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write("{broken\n\n")
+        status_report.append_history(self.f, self.rep(1060), keep=10)
+        self.assertEqual([r["t"] for r in status_report.read_history(path)], [1000, 1060])
+
+    def test_table_says_unpriced_and_partial_cost_plainly(self):
+        rows = [status_report.history_row(self.rep(1000, usd=None, complete=False)),
+                status_report.history_row(self.rep(1060, usd=1.25, complete=False)),
+                status_report.history_row(self.rep(1120, usd=2.0))]
+        out = status_report.render_history(rows)
+        self.assertIn("unpriced", out)
+        self.assertIn("$1.25+", out)
+        self.assertIn("$2.00", out)
+        self.assertIn("no history yet", status_report.render_history([]))
+
+
 # --------------------------------------------------------------------------- end-to-end
 class E2E(unittest.TestCase):
     @classmethod
@@ -1100,6 +1261,8 @@ class E2E(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.stub.calls.clear()
+        self.stub.tasks.clear()
+        self.stub.hooks.clear()
         self.stub.fail_roles.clear()
         self.stub.security_mode, self.stub.approver_mode = "round1_changes", "approve"
         self.stub.ui, self.stub.plan = False, None
@@ -1522,6 +1685,287 @@ class E2E(unittest.TestCase):
         a = self.f.create_job(self.repo, "First feature", VERIFY)
         b = self.f.create_job(self.repo, "Second feature", VERIFY)
         self.assertTrue(a.startswith("001-") and b.startswith("002-"))
+
+    # -- changing a request mid-way: amend (applied at a stage boundary) and cancel
+    def current_job(self):
+        return self.f.board.read()["jobs"][-1]["id"]
+
+    def test_amendment_during_build_revises_the_spec_and_redoes_only_the_delta(self):
+        self.stub.security_mode = "none"
+        seen = {}
+        self.stub.hooks["builder"] = lambda: seen.setdefault("res", self.f.amend_job(self.current_job(), "Also add an amended() helper"))
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)   # the hook fires while the builder works
+        jid = job["id"]
+        self.assertEqual((job["stage"], job["status"], job["decision"]), ("merged", "completed", "APPROVE"), job["reason"])
+        self.assertFalse(seen["res"]["applied_now"])                            # a running job is never changed under an agent
+        self.assertIn("next stage boundary", seen["res"]["note"])
+        spec = read(self.job_file(jid, "spec.md"))
+        self.assertIn("Amendment 1", spec)
+        self.assertIn("AC-3", spec)
+        self.assertNotIn("AC-3", read(self.job_file(jid, "spec-before-amendment-1.md")))   # the old spec is kept
+        item = self.f.amendments(jid).items()[0]
+        self.assertEqual((item["status"], item["batch"], job["amendments"]["applied"]), ("applied", 1, 1))
+        for log in ("builder-amend1.log", "test_agent-amend1.log", "spec_writer-amend1.log"):  # the delta was rebuilt by those agents
+            self.assertTrue(os.path.exists(self.job_file(jid, "logs", log)), log)
+        self.assertEqual(self.stub.calls.count("repository_discovery"), 3)      # discovery was not redone
+        self.assertEqual(self.stub.calls.count("spec_writer"), 6)               # written once, revised once
+        delta_tasks = [t for r, t in self.stub.tasks if r in ("builder", "test_agent") and "AMENDMENT" in t]
+        self.assertEqual(len(delta_tasks), 2)
+        self.assertTrue(all("Amendment 1: Also add an amended() helper" in t for t in delta_tasks))   # every agent is told
+        self.assertIn("def amended", read(os.path.join(self.repo, "calc.py")))
+        self.assertTrue(os.path.exists(os.path.join(self.repo, "tests", "test_multiply_amend1.py")))
+        self.assertEqual(job["round"], 1)                                       # nothing had been reviewed yet: no round was wasted
+        # delivered: a further change is refused, and so is a cancel
+        with self.assertRaises(FactoryError) as ctx:
+            self.f.amend_job(jid, "one more thing")
+        self.assertIn("already delivered", str(ctx.exception))
+        with self.assertRaises(FactoryError):
+            self.f.cancel_job(jid)
+        # an amendment that was recorded too late is reported, not dropped silently
+        self.f.amendments(jid).add("arrived after delivery", 9)
+        self.f._late_amendments(jid)
+        self.assertEqual(self.f.amendments(jid).items()[-1]["status"], "not_applied")
+        self.assertIn("NOT applied", " ".join(self.f.board.get(jid)["warnings"]))
+
+    def test_amendment_after_a_review_round_voids_that_round_and_resets_the_rework_budget(self):
+        self.stub.hooks["security"] = lambda: self.f.amend_job(self.current_job(), "Also add an amended() helper")
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        jid = job["id"]
+        self.assertEqual((job["stage"], job["status"]), ("merged", "completed"), job["reason"])
+        meta = self.f.meta(jid)
+        self.assertEqual((meta["round_floor"], meta["round_limit"]), (1, 3))    # round 1 judged the old spec; two fresh rounds are allowed
+        self.assertEqual(job["round"], 2)
+        self.assertFalse(os.path.exists(self.job_file(jid, "round-1", "consolidated-findings.md")))  # its findings were not sent to rework
+        self.assertNotIn("REWORK", " ".join(t for r, t in self.stub.tasks if r == "builder"))
+        self.assertTrue(os.path.exists(self.job_file(jid, "round-2", "review-security.md")))
+        self.assertEqual(job["history"][0]["reviews"]["security"], "CHANGES")   # the voided round stays visible as evidence
+        self.assertIn("Amendment 1", read(self.job_file(jid, "spec.md")))
+
+    def test_amending_a_needs_human_job_continues_it_and_voids_the_old_approval(self):
+        self.stub.security_mode, self.stub.approver_mode = "none", "escalate"
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        jid = job["id"]
+        self.assertEqual((job["status"], job["decision"]), ("needs-human", "ESCALATE"))
+        self.stub.approver_mode = "approve"
+        res = self.f.amend_job(jid, "Also add an amended() helper")             # the job is not running: this continues it
+        job = res["job"]
+        self.assertTrue(res["applied_now"])
+        self.assertEqual((job["stage"], job["status"], job["decision"]), ("merged", "completed", "APPROVE"), job["reason"])
+        self.assertTrue(read(self.job_file(jid, "decision-before-amendment-1.md")).startswith("ESCALATE"))   # old verdict kept, not trusted
+        self.assertTrue(read(self.job_file(jid, "decision.md")).startswith("APPROVE"))
+        self.assertEqual(self.f.meta(jid)["round_floor"], 1)
+        self.assertTrue(os.path.exists(self.job_file(jid, "round-2", "review-security.md")))
+        self.assertEqual(self.stub.calls.count("approver"), 6)                  # asked again on the amended work, not reused
+
+    def test_amendment_recorded_before_the_spec_exists_simply_reaches_the_spec_writer(self):
+        self.stub.security_mode = "none"
+        jid = self.f.create_job(self.repo, "Add a multiply function to calc", VERIFY)
+        self.f.amendments(jid).add("Also add an amended() helper", 2)
+        job = self.f.run_job(jid)
+        self.assertEqual((job["stage"], job["status"]), ("merged", "completed"), job["reason"])
+        self.assertFalse(os.path.exists(self.job_file(jid, "spec-before-amendment-1.md")))   # nothing to revise yet
+        self.assertEqual(self.stub.calls.count("spec_writer"), 3)               # written once, already knowing
+        spec_task = next(t for r, t in self.stub.tasks if r == "spec_writer")
+        self.assertIn("Amendment 1: Also add an amended() helper", spec_task)
+        self.assertEqual(self.f.amendments(jid).items()[0]["status"], "applied")
+
+    def test_amendment_limit_refuses_more_and_points_to_cancel(self):
+        jid = self.f.create_job(self.repo, "Add a multiply function to calc", VERIFY)
+        self.f.amendments(jid).add("one", 2)
+        self.f.amendments(jid).add("two", 2)
+        with self.assertRaises(FactoryError) as ctx:
+            self.f.amend_job(jid, "three")
+        self.assertIn("cancel", str(ctx.exception))
+        self.assertEqual(self.stub.calls, [])                                   # refused before any work was started
+
+    def test_human_approve_is_refused_while_an_amendment_is_unapplied(self):
+        self.stub.security_mode, self.stub.approver_mode = "none", "escalate"
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        self.f.amendments(job["id"]).add("a change nobody has applied yet", 2)
+        with self.assertRaises(FactoryError) as ctx:
+            self.f.approve_job(job["id"])
+        self.assertIn("not applied yet", str(ctx.exception))
+        self.assertNotIn("multiply", read(os.path.join(self.repo, "calc.py")))  # nothing was delivered
+
+    def test_cancelling_a_running_job_stops_it_within_a_step_and_keeps_the_branch(self):
+        self.stub.hooks["builder"] = lambda: self.f.cancel_job(self.current_job(), "wrong direction")
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        jid = job["id"]
+        self.assertEqual((job["stage"], job["status"]), ("cancelled", "cancelled"), job["reason"])
+        self.assertIn("wrong direction", job["reason"])
+        self.assertNotIn("approver", self.stub.calls)
+        self.assertNotIn("security", self.stub.calls)
+        self.assertNotIn("multiply", read(os.path.join(self.repo, "calc.py")))  # nothing delivered
+        self.assertTrue(gitops.branch_exists(self.repo, "factory/" + jid))      # the work done so far is kept
+        self.assertFalse(os.path.isdir(self.f.ws(jid, "build")))                # the working copies are released
+        self.assertEqual(self.stub.calls.count("builder"), 1)                   # it stopped at the next step, not after finishing
+        with self.assertRaises(FactoryError):
+            self.f.amend_job(jid, "too late")
+        again = self.f.resume(jid)[0]                                           # a cancelled job stays cancelled
+        self.assertEqual(again["status"], "cancelled")
+        self.assertEqual(self.stub.calls.count("builder"), 1)
+
+    def test_cancelling_a_job_that_is_not_running_is_immediate_and_frees_its_backlog_item(self):
+        write(self.f.backlog_path, "# Backlog\n- [ ] Add a multiply function to calc\n")
+        self.stub.security_mode, self.stub.approver_mode = "none", "escalate"
+        job = self.f.run_next(self.repo, VERIFY)
+        jid = job["id"]
+        self.assertIn("<!-- job:%s -->" % jid, read(self.f.backlog_path))
+        res = self.f.cancel_job(jid, "dropped")
+        self.assertTrue(res["stopped"])
+        job = self.f.board.get(jid)
+        self.assertEqual((job["status"], job["stage"]), ("cancelled", "cancelled"))
+        self.assertEqual(self.f.backlog_next(), "Add a multiply function to calc")   # can be run again
+        self.assertIn("already cancelled", self.f.cancel_job(jid)["note"])
+        self.assertEqual(status_report.build(self.f)["stuck_on"], [])           # a cancelled job is not "stuck"
+
+    def test_a_queued_request_can_be_amended_and_cancelled_before_it_starts(self):
+        e1, _ = self.f.submit_request(self.repo, "First", VERIFY)
+        res = self.f.amend_job(e1["id"], "but only for integers")
+        self.assertIsNone(res["job"])
+        req = self.f.queue.snapshot()[0][0]
+        self.assertIn("Amendment 1: but only for integers", req["feature"])
+        self.f.amend_job(e1["id"], "and negative numbers too")
+        with self.assertRaises(FactoryError) as ctx:
+            self.f.amend_job(e1["id"], "a third change")
+        self.assertIn("amend.max_per_job", str(ctx.exception))
+        self.f.cancel_job(e1["id"], "not needed")
+        self.assertEqual((self.f.queue.snapshot()[0][0]["status"], self.f.queue.waiting()), ("cancelled", 0))
+        with self.assertRaises(FactoryError):
+            self.f.cancel_job(e1["id"])                                         # already gone
+        with self.assertRaises(FactoryError):
+            self.f.amend_job("q-999", "x")
+        self.assertEqual(self.stub.calls, [])
+
+    def test_cancelled_job_ends_its_queue_request_as_cancelled(self):
+        entry, _ = self.f.submit_request(self.repo, "Add a multiply function to calc", VERIFY)
+        self.stub.hooks["builder"] = lambda: self.f.cancel_job(self.current_job(), "stop")
+        ran = self.f.work_queue(poll_seconds=0.05)
+        self.assertEqual([j["status"] for j in ran], ["cancelled"])
+        self.assertEqual(self.f.queue.snapshot()[0][0]["status"], "cancelled")
+        self.assertEqual(self.f.queue.counts()["cancelled"], 1)
+
+    # -- status history: a row per report
+    def test_every_report_adds_a_row_with_tokens_cost_and_station(self):
+        self.f.registry.cfg["models"]["m"].update(price_input_per_million=1.0, price_output_per_million=2.0)
+        self.stub.security_mode = "none"
+        job = self.f.run_feature(self.repo, "Add a multiply function to calc", verify=VERIFY)
+        self.assertEqual(job["stage"], "merged", job["reason"])
+        rows = status_report.read_history(status_report.history_path(self.f))
+        self.assertGreaterEqual(len(rows), 2)                                   # one when the run started, one when it stopped
+        first, last = rows[0], rows[-1]
+        self.assertLessEqual(first["tokens"], last["tokens"])                  # the total only ever grows during a run
+        self.assertEqual(last["station"], "done")
+        self.assertEqual(last["tokens"], job["usage"]["prompt_tokens"] + job["usage"]["completion_tokens"])
+        self.assertGreater(last["tokens"], 0)
+        self.assertGreater(last["cost_usd"], 0)
+        self.assertEqual((last["estimated_calls"], last["calls"]), (job["usage"]["calls"], job["usage"]["calls"]))  # stub reports no usage
+        self.assertEqual([r["t"] for r in rows], sorted(r["t"] for r in rows))
+        self.assertIn("done", status_report.render_history(rows))
+
+    # -- ticket intake from the dashboard (core/dashboard_server.py)
+    def start_dashboard(self, worker=False):
+        srv = DashboardServer(self.f, port=0, with_worker=worker, extra_repos=[self.repo])
+        srv.start()
+        self.addCleanup(srv.stop)
+        return srv
+
+    @staticmethod
+    def call(srv, method, path, body=None, headers=None):
+        c = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=30)
+        c.request(method, path, body=body, headers=headers or {})
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, data
+
+    def post_ticket(self, srv, payload, token=True, **headers):
+        h = {"Content-Type": "application/json"}
+        if token:
+            h["X-Factory-Token"] = json.loads(self.call(srv, "GET", "/api/config")[1])["token"]
+        h.update(headers)
+        status, data = self.call(srv, "POST", "/api/tickets", json.dumps(payload) if not isinstance(payload, bytes) else payload, h)
+        return status, json.loads(data)
+
+    def test_ticket_form_queues_a_request_with_title_description_and_acceptance_notes(self):
+        srv = self.start_dashboard()
+        cfg = json.loads(self.call(srv, "GET", "/api/config")[1])
+        self.assertEqual(cfg["repos"], [os.path.abspath(self.repo)])
+        status, res = self.post_ticket(srv, {"title": "Add multiply to calc", "description": "Used by the report page.",
+                                             "acceptance": "multiply(3, 4) is 12\nmultiply(0, 5) is 0", "repo": self.repo,
+                                             "verify": VERIFY[0]})
+        self.assertEqual(status, 201, res)
+        self.assertEqual((res["id"], res["position"]), ("q-001", 1))
+        req = self.f.queue.snapshot()[0][0]
+        self.assertEqual((req["status"], req["verify"]), ("queued", VERIFY))
+        self.assertTrue(req["feature"].startswith("Add multiply to calc\n\nUsed by the report page."))
+        self.assertIn("multiply(0, 5) is 0", req["feature"])
+        self.assertIn("spec must cover each", req["feature"])
+        self.assertEqual(self.stub.calls, [])                                    # no worker: nothing started, only queued
+
+    def test_ticket_form_refuses_bad_input_with_a_reason(self):
+        srv = self.start_dashboard()
+        cases = [({"title": "ab", "repo": self.repo}, "title"),
+                 ({"title": "A fine title", "repo": ""}, "repository"),
+                 ({"title": "A fine title", "repo": self.tmp}, "not a git repository"),
+                 ({"title": "A fine title", "repo": os.path.join(self.tmp, "nowhere")}, "not a git repository"),
+                 ({"title": "A fine title", "description": "x" * 7000, "repo": self.repo}, "too long"),
+                 ({"title": 5, "repo": self.repo}, "must be text")]
+        for payload, word in cases:
+            status, res = self.post_ticket(srv, payload)
+            self.assertEqual(status, 400, payload)
+            self.assertIn(word, res["error"])
+        status, res = self.post_ticket(srv, b"{not json")
+        self.assertEqual(status, 400)
+        status, res = self.post_ticket(srv, b"x" * 50000)
+        self.assertEqual(status, 413)
+        self.assertEqual(self.f.queue.counts()["queued"], 0)                    # nothing was queued by any of them
+
+    def test_ticket_form_is_not_open_to_other_pages_or_other_hosts(self):
+        srv = self.start_dashboard()
+        good = {"title": "Add multiply to calc", "repo": self.repo}
+        self.assertEqual(self.post_ticket(srv, good, token=False)[0], 403)                          # no token
+        self.assertEqual(self.post_ticket(srv, good, token=False, **{"X-Factory-Token": "guess"})[0], 403)
+        self.assertEqual(self.post_ticket(srv, good, Origin="http://evil.example")[0], 403)         # another site's page
+        self.assertEqual(self.post_ticket(srv, good, **{"Content-Type": "text/plain"})[0], 415)     # a "simple" cross-site form post
+        self.assertEqual(self.post_ticket(srv, good, Host="evil.example")[0], 403)                  # DNS rebinding
+        status, _ = self.call(srv, "GET", "/api/config", headers={"Host": "evil.example"})
+        self.assertEqual(status, 403)                                                                # the token is not handed out either
+        self.assertEqual(self.f.queue.counts()["queued"], 0)
+        self.assertEqual(self.post_ticket(srv, good)[0], 201)                                       # the real page works
+
+    def test_dashboard_server_serves_only_what_the_dashboard_reads(self):
+        srv = self.start_dashboard()
+        write(os.path.join(self.f.jobs_dir, "001-x", "spec.md"), "the spec")
+        write(os.path.join(self.f.jobs_dir, "001-x", ".lock"), "123")
+        write(os.path.join(self.tmp, "secret.txt"), "do not serve")
+        shutil.copy(os.path.join(ROOT, "factory", "dashboard.html"), self.f.fdir)
+        self.assertEqual(self.call(srv, "GET", "/")[0], 200)
+        self.assertIn(b"New ticket", self.call(srv, "GET", "/dashboard.html")[1])
+        self.assertEqual(self.call(srv, "GET", "/board.json")[0], 200)
+        self.assertEqual(json.loads(self.call(srv, "GET", "/queue.json")[1]), {"requests": []})   # nothing queued yet: empty, not an error
+        self.assertEqual(self.call(srv, "GET", "/status-history.jsonl")[0], 404)
+        self.assertEqual(self.call(srv, "GET", "/jobs/001-x/spec.md")[1], b"the spec")
+        for path in ("/jobs/001-x/.lock", "/jobs/001-x/../../secret.txt", "/jobs/%2e%2e/%2e%2e/secret.txt", "/../secret.txt",
+                     "/factory.py", "/api/tickets", "/jobs/001-x", "/jobs/001-x/nothing.md"):
+            self.assertEqual(self.call(srv, "GET", path)[0], 404, path)
+
+    def test_dashboard_worker_runs_a_submitted_ticket_to_delivery(self):
+        self.stub.security_mode = "none"
+        srv = self.start_dashboard(worker=True)
+        status, res = self.post_ticket(srv, {"title": "Add a multiply function to calc", "repo": self.repo, "verify": VERIFY[0]})
+        self.assertEqual((status, res["worker"]), (201, True))
+        deadline = time.time() + 240
+        while time.time() < deadline and self.f.queue.snapshot()[0][0]["status"] not in ("done", "failed", "needs-human"):
+            time.sleep(0.5)
+        req = self.f.queue.snapshot()[0][0]
+        self.assertEqual(req["status"], "done", req)
+        self.assertEqual(self.f.board.get(req["job"])["stage"], "merged")
+        self.assertIn("multiply", read(os.path.join(self.repo, "calc.py")))
+
+    def test_ticket_text_puts_the_title_first(self):
+        self.assertEqual(ticket_feature(" Title ", "", ""), "Title")
+        self.assertEqual(ticket_feature("T", "Body", "a\nb"), "T\n\nBody\n\nAcceptance notes from the ticket (the spec must cover each of these):\na\nb")
 
     def test_refuses_non_git_dir_and_missing_model_config(self):
         with self.assertRaises(FactoryError):

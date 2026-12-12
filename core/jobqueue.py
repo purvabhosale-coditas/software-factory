@@ -5,17 +5,19 @@
 of them. State lives in factory/queue.json, guarded by a cross-process file lock, so a request is claimed exactly once
 and a crashed worker's request is put back (or marked interrupted if its job had already started).
 
-Request states: queued -> running -> done | needs-human | failed, or interrupted (the worker died after the job started:
-`factory resume <job>` continues it and the request follows the job). No AI vendor or model is involved.
+Request states: queued -> running -> done | needs-human | failed | cancelled, or interrupted (the worker died after the job
+started: `factory resume <job>` continues it and the request follows the job). A request that is still queued can be amended
+(its text is edited) or cancelled (removed); once it runs, `factory amend|cancel` act on its job. No AI vendor or model is involved.
 """
 import json
 import os
 import time
 
+from .amendments import AmendError
 from .filelock import FileLock, pid_alive
 
-FINAL = ("done", "needs-human", "failed")
-FROM_JOB = {"completed": "done", "needs-human": "needs-human", "failed": "failed"}
+FINAL = ("done", "needs-human", "failed", "cancelled")
+FROM_JOB = {"completed": "done", "needs-human": "needs-human", "failed": "failed", "cancelled": "cancelled"}
 
 
 class QueueFull(Exception):
@@ -103,7 +105,7 @@ class JobQueue:
 
     def counts(self):
         reqs, active = self.snapshot()
-        c = {s: 0 for s in ("queued", "running", "interrupted", "done", "needs-human", "failed")}
+        c = {s: 0 for s in ("queued", "running", "interrupted", "done", "needs-human", "failed", "cancelled")}
         for e in reqs:
             c[e["status"]] = c.get(e["status"], 0) + 1
         c["active_jobs"] = active
@@ -144,6 +146,39 @@ class JobQueue:
             for e in data["requests"]:
                 if e["id"] == qid:
                     e.update(fields)
+            self._save(data)
+
+    def amend(self, qid, text, max_amendments):
+        """Edit a request that has not started: the amendment is appended to its text. -> the amendment as recorded."""
+        text = (text or "").strip()
+        if not text:
+            raise AmendError("an amendment needs text: say what should change")
+        with self.lock:
+            data = self._load()
+            self._sync(data)
+            e = next((x for x in data["requests"] if x["id"] == qid), None)
+            if e is None or e["status"] != "queued":
+                raise AmendError("request %s is not waiting in the queue (%s)%s" % (
+                    qid, e["status"] if e else "unknown", "; amend its job instead" if e and e.get("job") else ""))
+            notes = e.setdefault("amendments", [])
+            if len(notes) >= int(max_amendments):
+                raise AmendError("request %s already holds %d amendment(s) (amend.max_per_job in runtime.yaml); cancel it and submit the "
+                                 "combined requirement" % (qid, int(max_amendments)))
+            notes.append(text)
+            e["feature"] = "%s\n\nAmendment %d: %s" % (e["feature"], len(notes), text)
+            self._save(data)
+            return {"n": len(notes), "text": text}
+
+    def cancel(self, qid, reason=""):
+        """Remove a request that has not started."""
+        with self.lock:
+            data = self._load()
+            self._sync(data)
+            e = next((x for x in data["requests"] if x["id"] == qid), None)
+            if e is None or e["status"] != "queued":
+                raise AmendError("request %s is not waiting in the queue (%s)%s" % (
+                    qid, e["status"] if e else "unknown", "; cancel its job instead" if e and e.get("job") else ""))
+            e.update(status="cancelled", finished_at=_now(), error=(reason or "cancelled by a human")[:300])
             self._save(data)
 
     def attach_job(self, qid, jid):

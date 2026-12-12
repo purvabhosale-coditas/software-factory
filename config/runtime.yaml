@@ -42,11 +42,26 @@ queue:
   max_concurrent: 1              # jobs running at the same moment, across every factory process
   max_queued: 20                 # waiting requests; further submissions are refused
 
+# Ticket intake from the dashboard (`python factory.py dashboard`, see README "Tickets from the dashboard").
+# repos: repositories offered in the form's drop-down, besides those of earlier jobs and any --repo given on the command line.
+# A ticket may also name any other git repository on this machine by typing its path.
+intake:
+  repos: []
+
+# Changing a request after the job started (see README "Changing a request mid-way").
+#   `factory amend <job> "<change>"` is applied at the next stage boundary: the spec is revised, only the delta is rebuilt and
+#   re-reviewed, the old approval is void and the rework budget starts again. After this many amendments the job refuses more
+#   (cancel it and submit the combined requirement instead).
+amend:
+  max_per_job: 2
+
 # The factory's own status report, rewritten while a job runs: factory/status.md (text) and factory/status.json.
+# Every report is also appended to factory/status-history.jsonl (tokens, cost, tests, commits, station): `factory history`.
 status:
   enabled: true
-  interval_seconds: 120          # "every few minutes"
+  interval_seconds: 60           # a report, and a history row, every minute
   stall_minutes: 15              # a running job with no board update for this long is reported under "stuck on"
+  history_rows: 1440             # newest rows kept in status-history.jsonl (1440 = 24 h at one a minute)
   team: ""                       # shown in the report header; empty = $FACTORY_TEAM, else "factory"
 
 max_steps:

@@ -1,4 +1,4 @@
-"""The factory's own status report: written by the Orchestrator every few minutes, never by an agent.
+"""The factory's own status report: written by the Orchestrator every `status.interval_seconds` (a minute), never by an agent.
 
 Same shape on every run, so reports can be compared:
 
@@ -14,6 +14,10 @@ Every number is read from the run itself: tests from the test runner's output (`
 cost from the recorded token usage (`usage`), station and "stuck on" from board.json and the job locks. When a
 number cannot be known (a runner that prints no counts, a model with no price) the report says so; it never guesses.
 If the factory stops reporting, status.json's `generated_at` goes stale and the dashboard flags it.
+
+Every report is also appended, as one line, to factory/status-history.jsonl (tokens, cost, tests, commits, station), so the
+trend over the run can be read back (`factory history`, the dashboard's trend) and not only the latest snapshot. The file keeps
+the newest `status.history_rows` lines.
 """
 import json
 import os
@@ -21,12 +25,13 @@ import re
 import time
 
 from . import gitops, testcounts, usage
+from .filelock import FileLock
 
-STATION = {"queued": "discovery", "discovery": "discovery", "spec": "spec", "implement": "build", "rework": "build",
-           "test_execution": "test", "browser_check": "browser", "review": "review", "approval": "approval",
+STATION = {"queued": "discovery", "discovery": "discovery", "spec": "spec", "amending": "amending", "implement": "build",
+           "rework": "build", "test_execution": "test", "browser_check": "browser", "review": "review", "approval": "approval",
            "merging": "deliver", "opening-pr": "deliver", "merged": "done", "pr-opened": "done",
-           "needs-human": "needs human", "failed": "failed"}
-DEFAULTS = {"enabled": True, "interval_seconds": 120, "stall_minutes": 15, "team": ""}
+           "needs-human": "needs human", "failed": "failed", "cancelled": "cancelled"}
+DEFAULTS = {"enabled": True, "interval_seconds": 60, "stall_minutes": 15, "team": "", "history_rows": 1440}
 
 
 def settings(runtime):
@@ -34,6 +39,7 @@ def settings(runtime):
     cfg.update(runtime.get("status") or {})
     cfg["enabled"] = str(cfg["enabled"]).strip().lower() not in ("false", "0", "no")
     cfg["interval_seconds"] = max(5, int(cfg["interval_seconds"]))
+    cfg["history_rows"] = max(10, int(cfg["history_rows"]))
     cfg["stall_minutes"] = max(1, int(cfg["stall_minutes"]))
     cfg["team"] = str(cfg["team"] or os.environ.get("FACTORY_TEAM") or "factory")
     return cfg
@@ -198,9 +204,78 @@ def _atomic(path, text):
     os.replace(tmp, path)
 
 
+def history_row(rep):
+    """One line of status-history.jsonl: the numbers of a report, flat, so a trend can be drawn without parsing text."""
+    c, t, task = rep["cost"], rep["tests"], rep["task"]
+    return {"t": rep["generated_epoch"], "at": rep["generated_at"], "station": rep["station"],
+            "task": "%d of %d" % (task["index"], task["total"]) if task["total"] else None,
+            "tests": t["text"], "tests_passing": t.get("passing"), "tests_total": t.get("total"), "commits": rep["commits"],
+            "calls": c["calls"], "prompt_tokens": c["prompt_tokens"], "completion_tokens": c["completion_tokens"],
+            "tokens": c["prompt_tokens"] + c["completion_tokens"], "estimated_calls": c["estimated_calls"],
+            "cost_usd": c["usd"], "cost_complete": c["complete"],
+            "stuck": len(rep["stuck_on"]), "running": rep["queue"]["active_jobs"], "queued": rep["queue"]["queued"]}
+
+
+def history_path(f):
+    return os.path.join(f.fdir, "status-history.jsonl")
+
+
+def read_history(path, last=None):
+    """The rows of the history file (oldest first); damaged lines are skipped."""
+    rows = []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and "t" in row:
+                    rows.append(row)
+    except OSError:
+        return []
+    return rows[-last:] if last else rows
+
+
+def append_history(f, rep, keep):
+    """Append this report's row, keeping the newest `keep` rows. Safe across processes. A row older than the last one
+    (the clock went backwards) is dropped so the file stays in time order."""
+    path = history_path(f)
+    row = history_row(rep)
+    with FileLock(path + ".lock"):
+        rows = read_history(path)
+        if rows and rows[-1]["t"] > row["t"]:
+            return None
+        rows.append(row)
+        if len(rows) > keep * 1.2:  # trim in one go now and then, instead of rewriting the file every minute
+            rows = rows[-keep:]
+            _atomic(path, "".join(json.dumps(r) + "\n" for r in rows))
+        else:
+            with open(path, "a", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(row) + "\n")
+    return row
+
+
+def render_history(rows):
+    """A plain-text table, oldest first."""
+    if not rows:
+        return "no history yet (the factory writes a row every status.interval_seconds while a job runs)\n"
+    head = "%-8s %-12s %-22s %7s %10s  %s" % ("time", "station", "tests", "commits", "tokens", "cost")
+    out = [head]
+    for r in rows:
+        cost = ("$%.2f" % r["cost_usd"] + ("" if r.get("cost_complete") else "+")) if r.get("cost_usd") is not None else "unpriced"
+        out.append("%-8s %-12s %-22s %7d %10s  %s" % (time.strftime("%H:%M:%S", time.localtime(r["t"])), str(r["station"])[:12],
+                                                      str(r["tests"])[:22], r["commits"], "{:,}".format(r["tokens"]), cost))
+    return "\n".join(out) + "\n"
+
+
 def write(f, now=None):
-    """Build the report and write factory/status.json and factory/status.md. -> the report."""
+    """Build the report and write factory/status.json and factory/status.md, and append its row to the history. -> the report."""
     rep = build(f, now)
     _atomic(os.path.join(f.fdir, "status.json"), json.dumps(rep, indent=2) + "\n")
     _atomic(os.path.join(f.fdir, "status.md"), render_text(rep))
+    try:
+        append_history(f, rep, settings(f.runtime)["history_rows"])
+    except Exception as e:  # noqa: BLE001  the history is a record; failing to extend it must not hide the report
+        f.log("status history not updated: %s" % e)
     return rep

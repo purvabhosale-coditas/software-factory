@@ -46,6 +46,26 @@
   #report pre { flex:none; margin:0; padding:0; white-space:pre; font:13px/1.55 ui-monospace,Consolas,monospace; overflow:visible; }
   #report .side { color:var(--mute); font-size:12px; align-self:center; }
   #report .stale { color:var(--changes); font-weight:600; }
+  #report .trend { margin-left:auto; min-width:260px; }
+  #report .trend h3 { margin:0 0 2px; font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--mute); font-weight:600; }
+  #report .trend svg { display:block; width:100%; height:38px; margin-bottom:2px; }
+  #report .trend polyline { fill:none; stroke:var(--accent); stroke-width:1.6; vector-effect:non-scaling-stroke; }
+  #report .trend .tokens polyline { stroke:var(--run); }
+  #report .trend .num { font-size:12px; color:var(--ink); margin-bottom:6px; }
+  .badge.cancelled { background:#6b7280; } .badge.amended { background:var(--accent); }
+  #new-ticket { display:none; border:0; border-radius:6px; padding:6px 12px; background:var(--accent); color:#fff; font:inherit; font-size:13px; font-weight:600; cursor:pointer; }
+  #queue { margin:12px 24px 0; padding:8px 16px; background:#fff; border:1px solid var(--line); border-radius:8px; display:none; font-size:12px; color:var(--mute); }
+  #queue b { color:var(--ink); } #queue .q { padding:2px 0; }
+  #ticket { width:min(620px,94vw); height:auto; }
+  #ticket form { padding:14px 18px 18px; display:flex; flex-direction:column; gap:10px; }
+  #ticket label { font-size:12px; font-weight:600; display:flex; flex-direction:column; gap:3px; }
+  #ticket label small { font-weight:400; color:var(--mute); }
+  #ticket input, #ticket textarea, #ticket select { font:inherit; font-size:13px; padding:7px 9px; border:1px solid var(--line); border-radius:6px; background:#fff; }
+  #ticket textarea { min-height:90px; resize:vertical; }
+  #ticket .actions { display:flex; gap:10px; align-items:center; }
+  #ticket .actions button { border:0; border-radius:6px; padding:8px 16px; background:var(--accent); color:#fff; font:inherit; font-weight:600; cursor:pointer; }
+  #ticket .actions button:disabled { opacity:.5; cursor:default; }
+  #ticket-msg { font-size:12px; } #ticket-msg.err { color:var(--changes); } #ticket-msg.ok { color:var(--pass); }
   #banner { margin:14px 24px 0; padding:24px; text-align:center; color:var(--mute); background:#fff; border:1px dashed var(--line); border-radius:8px; display:none; }
   dialog { border:1px solid var(--line); border-radius:10px; padding:0; width:min(920px,94vw); height:min(82vh,760px); }
   dialog::backdrop { background:#0006; }
@@ -60,11 +80,24 @@
 </style>
 </head>
 <body>
-<header><h1>Software factory</h1><span id="status">loading…</span></header>
+<header><h1>Software factory</h1><button id="new-ticket" type="button">+ New ticket</button><span id="status">loading…</span></header>
 <div class="flow">discovery → spec → build ∥ test → test run → review (security · qa · code · ux · ui) → approval → pull request (or merge) &nbsp;|&nbsp; escalations wait in <b style="color:var(--human)">needs human</b>. Read-only view of board.json.</div>
-<div id="report"><pre id="report-text"></pre><div class="side" id="report-side"></div></div>
+<div id="report"><pre id="report-text"></pre><div class="side" id="report-side"></div><div class="trend" id="report-trend"></div></div>
+<div id="queue"></div>
 <div id="banner"></div>
 <main class="board" id="board"></main>
+
+<dialog id="ticket"><div class="dlg">
+  <header><strong>New ticket</strong><button class="x" type="button" onclick="document.getElementById('ticket').close()" aria-label="Close">×</button></header>
+  <form id="ticket-form">
+    <label>Title <input id="t-title" required minlength="3" maxlength="120" placeholder="Add rate limiting to the login API"></label>
+    <label>Description <small>what and why; anything the spec must know</small><textarea id="t-desc" maxlength="6000"></textarea></label>
+    <label>Acceptance notes <small>optional; one line per condition. The spec must cover each</small><textarea id="t-acc" maxlength="3000"></textarea></label>
+    <label>Repository <select id="t-repo"></select><input id="t-repo-other" placeholder="or type the path of a git repository on this machine"></label>
+    <label>Verify command <small>optional; replaces the discovered test commands (one per line)</small><textarea id="t-verify" maxlength="300" style="min-height:38px"></textarea></label>
+    <div class="actions"><button type="submit" id="t-send">Queue ticket</button><span id="ticket-msg" role="status"></span></div>
+  </form>
+</div></dialog>
 
 <dialog id="dlg"><div class="dlg">
   <header><strong id="dlg-title"></strong><button class="x" onclick="dlg.close()" aria-label="Close">×</button></header>
@@ -75,13 +108,14 @@
 
 <script>
 const COLS = [
-  ["discovery","Discovery",["queued","discovery"]], ["spec","Spec",["spec"]], ["build","Build + Test",["implement","rework"]],
+  ["discovery","Discovery",["queued","discovery"]], ["spec","Spec",["spec","amending"]], ["build","Build + Test",["implement","rework"]],
   ["test_execution","Test run",["test_execution","browser_check"]], ["review","Review",["review"]], ["approval","Approval",["approval","merging","opening-pr"]],
-  ["merged","Delivered",["merged","pr-opened"]], ["needs-human","Needs human",["needs-human","failed"]]];
+  ["merged","Delivered / cancelled",["merged","pr-opened","cancelled"]], ["needs-human","Needs human",["needs-human","failed"]]];
 const KEYS = ["security","qa","code","ux","ui"];
 const ROLE_LABEL = {repository_discovery:"discovery", spec_writer:"spec", builder:"builder", test_agent:"test",
                     security:"sec", qa:"qa", ux:"ux", ui_design:"ui", code:"code", approver:"approver"};
-const FILES_ALWAYS = ["repository-profile.md","standards.md","spec.md","build.md","test-agent.md","decision.md","baseline.json","evidence.jsonl"];
+const FILES_ALWAYS = ["repository-profile.md","standards.md","spec.md","amendments.json","spec-before-amendment-1.md","spec-before-amendment-2.md",
+                      "build.md","test-agent.md","decision.md","baseline.json","evidence.jsonl"];
 const dlg = document.getElementById("dlg");
 let jobs = [], lastText = "";
 
@@ -104,6 +138,9 @@ function card(j) {
   if (j.test_execution && j.test_execution !== "pending") b.append(badge("tests " + j.test_execution, j.test_execution === "passed" ? "ok" : j.test_execution === "running" ? "run" : "failed"));
   if (j.browser_check && !["pending", "not_required"].includes(j.browser_check)) b.append(badge("browser " + j.browser_check, j.browser_check === "passed" ? "ok" : j.browser_check === "running" ? "run" : "failed"));
   if (j.decision && j.decision !== "pending") b.append(badge(j.decision));
+  const am = j.amendments || {};
+  if (am.applied) b.append(Object.assign(badge("amended ×" + am.applied, "amended"), {title: "requirement changed after the job started; the spec was revised"}));
+  if (am.pending) b.append(Object.assign(badge(am.pending + " change pending", "run"), {title: "applied at the next stage boundary"}));
   c.append(b);
   const ag = el("div", "agents");
   Object.entries(j.agents || {}).forEach(([r, s]) => ag.append(Object.assign(el("span", "dot " + s, ROLE_LABEL[r] || r), {title: r + ": " + s})));
@@ -165,13 +202,42 @@ async function pollReport() {
     const q = rep.queue || {};
     const queueLine = "queue: " + (q.queued || 0) + " waiting · " + (q.active_jobs || 0) + " running";
     const busy = (rep.jobs || []).some(j => j.status === "in_progress");
-    if (busy && age > 2.5 * (rep.interval_seconds || 120)) {
+    if (busy && age > 2.5 * (rep.interval_seconds || 60)) {
       side.replaceChildren(el("div", "stale", "⚠ report is " + Math.round(age / 60) + " min old: the factory has stopped reporting"), el("div", null, queueLine));
     } else {
       side.replaceChildren(el("div", null, "reported " + age + " s ago"), el("div", null, queueLine));
     }
     box.style.display = "flex";
   } catch (e) { box.style.display = "none"; }
+}
+
+// factory/status-history.jsonl: one row per report (every status.interval_seconds). Drawn as two small trends: tokens and cost.
+const SVG = "http://www.w3.org/2000/svg";
+function spark(values) {
+  const svg = document.createElementNS(SVG, "svg"); svg.setAttribute("viewBox", "0 0 100 30"); svg.setAttribute("preserveAspectRatio", "none");
+  const pts = values.map((v, i) => [values.length < 2 ? 100 : i * 100 / (values.length - 1), v]);
+  const lo = Math.min(...values), hi = Math.max(...values), span = hi - lo || 1;
+  const line = document.createElementNS(SVG, "polyline");
+  line.setAttribute("points", pts.map(([x, v]) => x.toFixed(1) + "," + (28 - (v - lo) / span * 26).toFixed(1)).join(" "));
+  svg.append(line);
+  return svg;
+}
+async function pollTrend() {
+  const box = document.getElementById("report-trend");
+  try {
+    const r = await fetch("status-history.jsonl?t=" + Date.now(), {cache: "no-store"});
+    if (!r.ok) throw new Error("none yet");
+    const rows = (await r.text()).split("\n").map(l => { try { return JSON.parse(l); } catch (e) { return null; } }).filter(x => x && x.t).slice(-60);
+    if (rows.length < 2) throw new Error("too short");
+    const last = rows[rows.length - 1], prev = rows[rows.length - 2];
+    const priced = rows.filter(x => x.cost_usd != null);
+    const tok = el("div", "tokens"), cost = el("div", "cost");
+    tok.append(el("h3", null, "tokens · last " + rows.length + " reports"), spark(rows.map(x => x.tokens)),
+               el("div", "num", last.tokens.toLocaleString() + " (" + (last.tokens >= prev.tokens ? "+" : "") + (last.tokens - prev.tokens).toLocaleString() + " since the previous report)"));
+    cost.append(el("h3", null, "cost"), priced.length > 1 ? spark(priced.map(x => x.cost_usd)) : el("div", "num", ""),
+                el("div", "num", last.cost_usd == null ? "unpriced: set prices in config/models.yaml" : "$" + last.cost_usd.toFixed(2) + (last.cost_complete ? "" : "+ (some models unpriced)")));
+    box.replaceChildren(tok, cost);
+  } catch (e) { box.replaceChildren(); }
 }
 
 async function openJob(j) {
@@ -198,7 +264,59 @@ async function openJob(j) {
   dlg.showModal();
 }
 
-poll(); pollReport(); setInterval(poll, 3000); setInterval(pollReport, 3000);
+// Ticket intake: only offered when this page is served by `python factory.py dashboard` (it answers /api/config). With a plain
+// static server the button stays hidden and the dashboard is read-only, as before.
+let intake = null;
+async function initIntake() {
+  try {
+    const r = await fetch("api/config", {cache: "no-store"});
+    if (!r.ok) throw new Error("no intake");
+    intake = await r.json();
+  } catch (e) { return; }
+  const sel = document.getElementById("t-repo");
+  sel.replaceChildren(...(intake.repos.length ? intake.repos : ["(none known yet: type a path below)"]).map(p => Object.assign(el("option", null, p), {value: intake.repos.length ? p : ""})));
+  document.getElementById("new-ticket").style.display = "inline-block";
+}
+document.getElementById("new-ticket").onclick = () => {
+  const msg = document.getElementById("ticket-msg"); msg.textContent = ""; msg.className = "";
+  document.getElementById("ticket").showModal(); document.getElementById("t-title").focus();
+};
+document.getElementById("ticket-form").oninput = () => { const m = document.getElementById("ticket-msg"); m.textContent = ""; m.className = ""; };
+document.getElementById("ticket-form").onsubmit = async ev => {
+  ev.preventDefault();
+  const msg = document.getElementById("ticket-msg"), send = document.getElementById("t-send");
+  const other = document.getElementById("t-repo-other").value.trim();
+  const body = {title: document.getElementById("t-title").value, description: document.getElementById("t-desc").value,
+                acceptance: document.getElementById("t-acc").value, verify: document.getElementById("t-verify").value,
+                repo: other || document.getElementById("t-repo").value};
+  send.disabled = true; msg.className = ""; msg.textContent = "Queueing…";
+  try {
+    const r = await fetch("api/tickets", {method: "POST", headers: {"Content-Type": "application/json", "X-Factory-Token": intake.token}, body: JSON.stringify(body)});
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
+    msg.className = "ok"; msg.textContent = "Queued as " + data.id + " (position " + data.position + "). " + (data.worker ? "It starts as soon as a slot is free." : data.note);
+    ["t-title", "t-desc", "t-acc", "t-verify", "t-repo-other"].forEach(id => { document.getElementById(id).value = ""; });
+    pollQueue();
+  } catch (e) { msg.className = "err"; msg.textContent = e.message; }
+  send.disabled = false;
+};
+
+// Requests waiting or running (factory/queue.json), so a ticket you just sent is visible before its job exists.
+async function pollQueue() {
+  const box = document.getElementById("queue");
+  try {
+    const r = await fetch("queue.json?t=" + Date.now(), {cache: "no-store"});
+    if (!r.ok) throw new Error("none");
+    const open = ((await r.json()).requests || []).filter(e => ["queued", "running", "interrupted"].includes(e.status));
+    if (!open.length) throw new Error("empty");
+    box.replaceChildren(el("b", null, "Queue: " + open.length + " open request(s)"),
+      ...open.map(e => el("div", "q", e.id + " · " + e.status + " · " + (e.feature || "").split("\n")[0].slice(0, 90) + (e.job ? "  → " + e.job : ""))));
+    box.style.display = "block";
+  } catch (e) { box.style.display = "none"; }
+}
+
+poll(); pollReport(); pollTrend(); pollQueue(); initIntake();
+setInterval(poll, 3000); setInterval(pollReport, 3000); setInterval(pollTrend, 15000); setInterval(pollQueue, 4000);
 </script>
 </body>
 </html>
